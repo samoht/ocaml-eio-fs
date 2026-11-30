@@ -383,6 +383,23 @@ let test_pipe_writev () =
   let read = Eio.Flow.read_all r in
   Alcotest.(check string) "same result" "helloworld!" read
 
+let test_pipe_reads () =
+  pipe_setup @@ fun (r, w) ->
+  let bufs = Cstruct.[ of_string "hello" ] in
+  let wrote = Eio.Flow.single_write w bufs in
+  Eio.Flow.close w;
+  Alcotest.(check int) "wrote everything" 5 wrote;
+  let read = Eio.Flow.read_all r in
+  Alcotest.(check string) "same result" "hello" read;
+  let raise_eof () =
+    match Eio.Flow.single_read r (Cstruct.create 1) with
+    | exception End_of_file -> ()
+    | i -> Alcotest.failf "Expected reads to raise EOF but got %i bytes" i
+  in
+  raise_eof ();
+  raise_eof ();
+  raise_eof ()
+
 let test_fd_resource () =
   Eio_mock.Backend.run @@ fun () ->
   Eio_fs_mem.run @@ fun env ->
@@ -416,6 +433,7 @@ let suite =
       Alcotest.test_case "pipes: epipe" `Quick test_epipe;
       Alcotest.test_case "pipes: pipe capacity" `Quick test_pipe_capacity;
       Alcotest.test_case "pipes: writev" `Quick test_pipe_writev;
+      Alcotest.test_case "pipes: reads and eof" `Quick test_pipe_reads;
       Alcotest.test_case "accessing underlying FDs works" `Quick
         test_fd_resource;
     ] )
