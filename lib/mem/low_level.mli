@@ -110,9 +110,6 @@ module Resource : sig
   type 'a t = ([> `Mem_fd ] as 'a) Eio.Resource.t
   (** Resources that have FDs are tagged with [`Mem_fd]. *)
 
-  type ('t, _, _) Eio.Resource.pi +=
-    | T : ('t, 't -> Fd.t, [> `Mem_fd ]) Eio.Resource.pi
-
   val fd : _ t -> Fd.t
   (** [fd t] returns the FD being wrapped by a resource. *)
 

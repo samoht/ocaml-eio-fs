@@ -55,7 +55,11 @@ let make_process_mgr user t =
       ( (r :> [ Eio.Flow.source_ty | `Close ] Eio.Flow.source),
         (w :> [ Eio.Flow.sink_ty | `Close ] Eio.Flow.sink) )
 
-    let spawn _ = failwith "Eio_fs_mem does not support spawning subprocesses."
+    let spawn _ =
+      let exn = Eio.Exn.create (Eio.Exn.Not_available (Eio_fs "")) in
+      let exn = Eio.Exn.add_context exn "process mgr spawn" in
+      raise exn
+
     let environment _ = Eio.Process.Env.empty
     let getenv_opt t v = environment t |> Eio.Process.Env.get_opt v
   end in

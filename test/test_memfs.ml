@@ -311,16 +311,77 @@ let test_stdio () =
   Eio.Flow.copy env#stdin env#stdout;
   Alcotest.(check string) "same output" "hello world" (Buffer.contents buf)
 
-let test_pipe () =
+let pipe_setup fn =
   Eio_mock.Backend.run @@ fun () ->
   Eio_fs_mem.run @@ fun env ->
   Eio.Switch.run @@ fun sw ->
   let r, w = Eio.Process.pipe ~sw env#process_mgr in
+  fn (r, w)
+
+let test_pipe () =
+  pipe_setup @@ fun (r, w) ->
   Eio.Flow.copy_string "hello, world!" w;
   Eio.Flow.close w;
   let buf = Buffer.create 16 in
   Eio.Flow.copy r (Eio.Flow.buffer_sink buf);
   Alcotest.(check string) "same output" "hello, world!" (Buffer.contents buf)
+
+let test_pipe_short_read () =
+  pipe_setup @@ fun (r, w) ->
+  let buf = Cstruct.create 1 in
+  Eio.Flow.copy_string "hey" w;
+  Eio.Flow.close w;
+  let check_char c =
+    let i = Eio.Flow.single_read r buf in
+    Alcotest.(check int) "single byte read" 1 i;
+    Alcotest.(check char) "same character" c (Cstruct.get_char buf 0)
+  in
+  check_char 'h';
+  check_char 'e';
+  check_char 'y';
+  match check_char '!' with
+  | exception End_of_file -> ()
+  | _ -> Alcotest.fail "Expected read to return end of file!"
+
+let test_epipe () =
+  pipe_setup @@ fun (r, w) ->
+  Eio.Flow.close r;
+  match Eio.Flow.copy_string "epipe?" w with
+  | exception Eio.Io (Eio.Net.(E (Connection_reset _)), _) -> ()
+  | _ -> Alcotest.fail "Expected a connection reset error"
+
+let test_pipe_capacity () =
+  pipe_setup @@ fun (_, w) ->
+  let buf = Cstruct.create 512 in
+  let exception Success in
+  let wrote = ref 0 in
+  let last_seen = ref 0 in
+  try
+    Eio.Fiber.both
+      (fun () ->
+        while true do
+          if !last_seen = !wrote && !wrote = 65_536 then raise Success
+          else begin
+            last_seen := !wrote;
+            Eio.Fiber.yield ()
+          end
+        done)
+      (fun () ->
+        while true do
+          let b = Eio.Flow.single_write w [ buf ] in
+          wrote := !wrote + b;
+          Eio.Fiber.yield ()
+        done)
+  with Success -> ()
+
+let test_pipe_writev () =
+  pipe_setup @@ fun (r, w) ->
+  let bufs = Cstruct.[ of_string "hello"; of_string "world"; of_string "!" ] in
+  let wrote = Eio.Flow.single_write w bufs in
+  Eio.Flow.close w;
+  Alcotest.(check int) "wrote everything" 11 wrote;
+  let read = Eio.Flow.read_all r in
+  Alcotest.(check string) "same result" "helloworld!" read
 
 let test_fd_resource () =
   Eio_mock.Backend.run @@ fun () ->
@@ -350,7 +411,11 @@ let suite =
       Alcotest.test_case "Windows: a run and a file held open" `Quick
         test_windows_run;
       Alcotest.test_case "standard IO behaves normally" `Quick test_stdio;
-      Alcotest.test_case "pipes work" `Quick test_pipe;
+      Alcotest.test_case "pipes: simple" `Quick test_pipe;
+      Alcotest.test_case "pipes: short reads" `Quick test_pipe_short_read;
+      Alcotest.test_case "pipes: epipe" `Quick test_epipe;
+      Alcotest.test_case "pipes: pipe capacity" `Quick test_pipe_capacity;
+      Alcotest.test_case "pipes: writev" `Quick test_pipe_writev;
       Alcotest.test_case "accessing underlying FDs works" `Quick
         test_fd_resource;
     ] )

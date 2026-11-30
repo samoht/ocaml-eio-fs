@@ -19,7 +19,7 @@ type Eio.Exn.Backend.t += Eio_fs of string
 
 (* Why a confined capability refused a path, named as eio_posix names it: by
    what the caller asked for, never by where the capability sits. *)
-type Eio.Exn.Backend.t += Outside_sandbox of string | Absolute_path
+type Eio.Exn.Backend.t += Outside_sandbox of string | Absolute_path | Epipe
 
 let () =
   let pp_eio_fs ppf = function
@@ -34,6 +34,9 @@ let () =
         true
     | Absolute_path ->
         Fmt.pf ppf "Absolute_path";
+        true
+    | Epipe ->
+        Fmt.pf ppf "Broken pipe";
         true
     | _ -> false
   in
@@ -53,6 +56,7 @@ module Error = struct
 
   (* ELOOP, which Eio raises as [Symlink]. *)
   let symlink_loop () = raise (Eio.Fs.err Eio.Fs.Symlink)
+  let epipe () = Eio.Net.err (Connection_reset Epipe)
 
   (* A caller's mistake, as eio_posix reports it. *)
   let badf () =
@@ -189,16 +193,111 @@ module Symlink = struct
 end
 
 module Pipe = struct
-  type t = { chunks : Cstruct.t option Eio.Stream.t; stat : Eio.File.Stat.t }
+  (* See "Pipe Capcity" https://linux.die.net/man/7/pipe *)
+  let pipe_capacity = 65_536
 
-  let make stat = { chunks = Eio.Stream.create max_int; stat }
+  (* We try to write in chunks to honour the possible interleaving
+     of big writes into a pipe. *)
+  let buf_size = 4_096
+
+  type t = {
+    chunks : Cstruct.t Queue.t;
+    stat : Eio.File.Stat.t;
+    lock : Eio.Mutex.t; (* The lock is used to update bytes. *)
+    space : Eio.Condition.t; (* Broadcast if there is more space in the pipe *)
+    not_empty : Eio.Condition.t;
+        (* Broadcast if there is something to be read. *)
+    mutable closed : bool; (* If the pipe is closed *)
+    mutable bytes : int; (* Number of bytes in the pipe. *)
+    mutable head_off : int; (* Used for partial reads. *)
+  }
+
+  let make stat =
+    {
+      chunks = Queue.create ();
+      stat;
+      lock = Eio.Mutex.create ();
+      space = Eio.Condition.create ();
+      not_empty = Eio.Condition.create ();
+      closed = false;
+      bytes = 0;
+      head_off = 0;
+    }
+
+  let with_lock t f = Eio.Mutex.use_ro t.lock f
+
+  let rec reserve t len =
+    if t.closed then raise (Error.epipe ());
+    if t.bytes + len > pipe_capacity then begin
+      Eio.Condition.await t.space t.lock;
+      reserve t len
+    end
+    else t.bytes <- t.bytes + len
+
+  let write_buf t buf =
+    let len = Cstruct.length buf in
+    with_lock t (fun () ->
+        reserve t len;
+        Queue.add buf t.chunks;
+        Eio.Condition.broadcast t.not_empty)
 
   let write t buf =
-    Eio.Stream.add t.chunks (Some buf);
-    Cstruct.length buf
+    let len = Cstruct.length buf in
+    let rec go off =
+      if off < len then begin
+        let n = min buf_size (len - off) in
+        write_buf t (Cstruct.sub_copy buf off n);
+        go (off + n)
+      end
+    in
+    go 0;
+    len
 
-  let read t = Eio.Stream.take t.chunks
-  let close t = Eio.Stream.add t.chunks None
+  let read t dst =
+    let read_len = Cstruct.length dst in
+    if read_len = 0 then 0
+    else
+      with_lock t @@ fun () ->
+      (* If there is nothing to read, then wait for something. *)
+      while Queue.is_empty t.chunks && not t.closed do
+        Eio.Condition.await t.not_empty t.lock
+      done;
+      if Queue.is_empty t.chunks then raise End_of_file;
+      let rec read_loop so_far =
+        (* Either if we have read into all of [dst] or if we have run out of
+           things to read, return. *)
+        if so_far = read_len || Queue.is_empty t.chunks then so_far
+        else
+          (* Take the head. *)
+          let head = Queue.peek t.chunks in
+          (* Use the current head offset to check if we have already partially read
+             the buffer at the front of the queue. *)
+          let head_len = Cstruct.length head - t.head_off in
+          let n = min (read_len - so_far) head_len in
+          Cstruct.blit head t.head_off dst so_far n;
+          let () =
+            (* If we have read the rest of the head chunk, then pop it off the stack. *)
+            if n = head_len then begin
+              t.head_off <- 0;
+              ignore (Queue.pop t.chunks)
+            end
+            (* Otherwise, update the head offset to wherever we got to. *)
+              else t.head_off <- t.head_off + n
+          in
+          read_loop (so_far + n)
+      in
+      let total = read_loop 0 in
+      t.bytes <- t.bytes - total;
+      if total > 0 then Eio.Condition.broadcast t.space;
+      total
+
+  let close t =
+    with_lock t (fun () ->
+        if not t.closed then begin
+          t.closed <- true;
+          Eio.Condition.broadcast t.not_empty;
+          Eio.Condition.broadcast t.space
+        end)
 end
 
 module File = File_node
@@ -988,7 +1087,7 @@ let close_resource = function
       Fs_resource.Pipe p
   | v -> v
 
-(* Closing an already-closed handle does nothing, as [Eio.Fs_resource.close]
+(* Closing an already-closed handle does nothing, as [Eio.Resource.close]
    specifies and eio's posix backend does. A handle with two owners, a caller
    closing early in front of its switch, is the ordinary reason. *)
 let close (fd : Fd.t) =
@@ -1227,7 +1326,8 @@ let openat ~mode ~sw dir_fd path flags =
   fd
 
 let pipe ~sw user fs =
-  let stat = default_stat in
+  locked fs @@ fun () ->
+  let stat = { default_stat with kind = `Fifo } in
   let pipe = Pipe.make stat in
   let resource = ref (Fs_resource.Pipe pipe) in
   let r = next_fd_of_fds fs.fds in
@@ -1928,19 +2028,12 @@ let read_at (e : File.t) off bufs =
       read + n)
     0 bufs
 
-let blit_into_bufs buf bufs =
-  let i = ref 0 in
-  let len = Cstruct.length buf in
-  List.iter
-    (fun obuf ->
-      if !i >= len then ()
-      else
-        let olen = Cstruct.length obuf in
-        let actual_len = min (len - !i) olen in
-        Cstruct.blit buf !i obuf 0 actual_len;
-        i := !i + actual_len)
-    bufs;
-  !i
+let rec single_read_to_readv total read = function
+  | [] -> total
+  | buf :: bufs ->
+      let i = read buf in
+      if i = Cstruct.length buf then single_read_to_readv (total + i) read bufs
+      else total + i
 
 let readv t bufs =
   locked t.Fd.fs @@ fun () ->
@@ -1951,11 +2044,8 @@ let readv t bufs =
       let read = read_at e (Optint.Int63.to_int t.pos) bufs in
       t.pos <- Optint.Int63.add t.pos (Optint.Int63.of_int read);
       read
-  | Stdin (_, r) -> Eio.Flow.single_read r (List.hd bufs)
-  | Pipe p -> (
-      match Pipe.read p with
-      | None -> raise End_of_file
-      | Some buf -> blit_into_bufs buf bufs)
+  | Stdin (_, r) -> single_read_to_readv 0 (Eio.Flow.single_read r) bufs
+  | Pipe p -> single_read_to_readv 0 (Pipe.read p) bufs
   | r -> not_a_file "readv" r
 
 (* Positioned reads and writes never move the cursor. *)
