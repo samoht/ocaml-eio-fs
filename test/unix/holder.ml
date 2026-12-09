@@ -1,5 +1,6 @@
 (* What the cases of this executable share: a fresh directory of the real
-   file system, and another process holding a lock in it. *)
+   file system, another process holding a lock in it, and a fresh session
+   opening a terminal. *)
 
 let with_real_dir_env fn =
   Eio_main.run @@ fun env ->
@@ -44,3 +45,22 @@ let status =
       | `Exited n -> Fmt.pf ppf "exited %d" n
       | `Signaled n -> Fmt.pf ppf "signalled %d" n)
     ( = )
+
+let no_ctty_arg = "--open-terminal-without-ctty"
+
+(* Starts a session of its own, which has no controlling terminal, opens the
+   terminal device [name] through {!Eio_fs_unix.open_terminal}, and exits 0
+   when the session still has no controlling terminal, 1 when the open gave it
+   one. [/dev/tty] opens only on a controlling terminal. *)
+let open_without_ctty name =
+  ignore (Unix.setsid () : int);
+  Eio_main.run @@ fun env ->
+  Eio.Switch.run @@ fun sw ->
+  let _ : Eio_unix.File.rw_ty Eio.Resource.t =
+    Eio_fs_unix.open_terminal ~sw Eio.Path.(Eio.Stdenv.fs env / name)
+  in
+  match Unix.openfile "/dev/tty" [ Unix.O_RDWR ] 0 with
+  | fd ->
+      Unix.close fd;
+      exit 1
+  | exception Unix.Unix_error (Unix.ENXIO, _, _) -> exit 0

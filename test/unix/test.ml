@@ -154,6 +154,8 @@ let () =
   | [ _; arg; path ] when String.equal arg taker_arg -> taker path
   | [ _; arg; gate; path ] when String.equal arg gated_taker_arg ->
       gated_taker gate path
+  | [ _; arg; name ] when String.equal arg Holder.no_ctty_arg ->
+      Holder.open_without_ctty name
   | [ _; arg ] when String.equal arg lease_test_arg ->
       Sys.argv.(1) <- "test";
       Alcotest.run "eio-fs.unix.lease"
@@ -166,6 +168,11 @@ let () =
           Test_lease.suite;
           Test_link.suite;
           Test_hard_link.suite;
+          Test_set_times.suite;
+          Test_mkfifo.suite;
+          Test_access.suite;
+          Test_realpath.suite;
+          Test_open_terminal.suite;
           Test_grant.suite;
           Test_clone_files.suite;
           Test_publish_files.suite;

@@ -65,9 +65,29 @@ let test_space () =
     && Int64.compare (Int64.add space.used space.free) (Int64.add total gib)
        <= 0)
 
+(* eio_fs_unix.mli, statvfs: the fragment size and the preferred transfer
+   size are [f_frsize] and [f_bsize] as GNU coreutils' [stat -f] reads them
+   (its %S and %s), on Linux, where that [stat] is the system's. Catches
+   [transfer_size] read from [f_frsize] or left out, where the two differ. *)
+let test_sizes () =
+  if Sys.file_exists "/proc/self/mountinfo" then begin
+    Eio_main.run @@ fun env ->
+    let path = Filename.get_temp_dir_name () in
+    let s = Eio_fs_unix.statvfs Eio.Path.(Eio.Stdenv.fs env / path) in
+    let ic =
+      Unix.open_process_args_in "stat" [| "stat"; "-f"; "-c"; "%S %s"; path |]
+    in
+    let line = input_line ic in
+    ignore (Unix.close_process_in ic : Unix.process_status);
+    Alcotest.(check string)
+      "f_frsize and f_bsize" line
+      (Fmt.str "%Ld %Ld" s.block_size s.transfer_size)
+  end
+
 let suite =
   ( "volume",
     [
+      Alcotest.test_case "fragment and transfer sizes" `Quick test_sizes;
       Alcotest.test_case "space is free and used" `Quick test_space;
       Alcotest.test_case "used fits its container" `Quick
         test_fits_its_container;
