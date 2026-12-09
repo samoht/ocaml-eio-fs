@@ -11,6 +11,7 @@
 - `Eio_fs_sync.publish` takes a seed that creates its temporary, such as a clone, and a bounded copy no longer allocates 128 KiB per value (#35)
 - `Eio_fs_unix.clone_files`, `publish_files` and `remove_files`, each one call on a system thread for a whole list (#36)
 - `Eio_fs.Path.entry_kinds`, `stats`, `stats_of`, `stat_opt`, `save_each`, `load_each`, `unlink_each`, `head`, `remove_empty` and `pp_name`, and `Eio_fs.Nofollow.read` and `read_at` (#37)
+- `Eio_fs_unix.grant_owners`, and `granting`, which tries a refused call once more after `grant_owner` (#39)
 
 ### Changed
 

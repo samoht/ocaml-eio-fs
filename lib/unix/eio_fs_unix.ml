@@ -263,6 +263,16 @@ let rec grant_owner p =
       | exception Eio.Io _ -> ())
   | _ | (exception Eio.Io _) -> ()
 
+let grant_owners dir names =
+  List.iter (fun n -> grant_owner Eio.Path.(dir / n)) names
+
+let granting p f =
+  match f () with
+  | Ok _ as ok -> ok
+  | Error _ ->
+      grant_owner p;
+      f ()
+
 let rec revoke_writes p =
   let stat = Eio.Path.stat ~follow:false p in
   (match stat.kind with

@@ -136,6 +136,16 @@ val grant_owner : _ Eio.Path.t -> unit
     it is, for the removal to name; a [p] that is not a directory is left alone.
     It costs a stat per entry and a listing per directory. *)
 
+val grant_owners : _ Eio.Path.t -> string list -> unit
+(** [grant_owners dir names] is {!grant_owner} of each [dir/name] in turn, a
+    [name] of several segments, as [_build/default], among them. *)
+
+val granting : _ Eio.Path.t -> (unit -> ('a, 'e) result) -> ('a, 'e) result
+(** [granting p f] is [f ()] and, when it is [Error], [f ()] once more after
+    {!grant_owner} on [p]: a removal that a tree left read-only refused is tried
+    again once its owner can unlink every entry, and one that succeeds costs no
+    walk. *)
+
 val revoke_writes : _ Eio.Path.t -> unit
 (** [revoke_writes p] removes every write bit from the file or directory [p] and
     from each file and directory under it. An entry that has none is left as it
