@@ -641,3 +641,27 @@ let remove_tree ?(grant = false) ?last (path : [> Eio.Fs.dir_ty ] Eio.Path.t) =
   | () | (exception Eio.Io (Eio.Fs.E (Not_found _), _)) -> ()
   | exception Eio.Io (err, _) -> ignore (refuse_io r root err));
   { entries = r.entries; bytes = r.bytes; refused = List.rev r.refusals }
+
+let unix_error = function
+  | Eio.Io
+      ( ( Eio.Exn.X (Eio_unix.Unix_error (code, call, arg))
+        | Eio.Fs.E
+            ( Already_exists (Eio_unix.Unix_error (code, call, arg))
+            | Not_found (Eio_unix.Unix_error (code, call, arg))
+            | Permission_denied (Eio_unix.Unix_error (code, call, arg)) ) ),
+        _ )
+  | Unix.Unix_error (code, call, arg) ->
+      Some (code, call, arg)
+  | _ -> None
+
+let error_message e =
+  match unix_error e with
+  | Some (code, _, _) -> Unix.error_message code
+  | None -> (
+      match e with
+      | Eio.Io (Eio.Fs.E File_too_large, _) -> Unix.error_message EFBIG
+      | Eio.Io (Eio.Fs.E Symlink, _) -> Unix.error_message ELOOP
+      | Eio.Io (Eio.Fs.E (Already_exists _), _) -> Unix.error_message EEXIST
+      | Eio.Io (Eio.Fs.E (Not_found _), _) -> Unix.error_message ENOENT
+      | Eio.Io (Eio.Fs.E (Permission_denied _), _) -> Unix.error_message EACCES
+      | e -> Printexc.to_string e)

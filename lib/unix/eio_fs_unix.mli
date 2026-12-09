@@ -505,6 +505,24 @@ val set_xattr : _ Eio.Path.t -> string -> string -> unit
 module Link = Link
 module Batch = Batch
 
+(** {1:errors System errors} *)
+
+val unix_error : exn -> (Unix.error * string * string) option
+(** [unix_error e] is [Some (code, call, arg)] when [e] is the system call
+    [call] on [arg] failing with [code]: a [Unix.Unix_error], or an [Eio.Io]
+    whose error is an [Eio_unix.Unix_error], directly or as the backend error of
+    [Eio.Fs.Already_exists], [Not_found] or [Permission_denied]. It is [None]
+    for any other exception. *)
+
+val error_message : exn -> string
+(** [error_message e] is the system's reason for the failure [e], such as
+    ["File too large"]: the {!Unix.error_message} of the code {!unix_error}
+    finds. An [Eio.Io] that carries no code reads as the code its class stands
+    for: [Eio.Fs.File_too_large] as [EFBIG], [Symlink] as [ELOOP],
+    [Already_exists] as [EEXIST], [Not_found] as [ENOENT] and
+    [Permission_denied] as [EACCES]. Any other exception reads as
+    {!Printexc.to_string}. *)
+
 (** {1:removal Removing a tree} *)
 
 type removed = {
