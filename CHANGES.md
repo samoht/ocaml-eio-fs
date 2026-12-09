@@ -13,6 +13,7 @@
 - `Eio_fs.Path.entry_kinds`, `stats`, `stats_of`, `stat_opt`, `save_each`, `load_each`, `unlink_each`, `head`, `remove_empty` and `pp_name`, and `Eio_fs.Nofollow.read` and `read_at` (#37)
 - `Eio_fs_unix.grant_owners`, and `granting`, which tries a refused call once more after `grant_owner` (#39)
 - `Eio_fs_unix.with_lock` and the leases take `?mode` for a shared lock, a hold names its file by device and inode, and `?stamp` prepares a lease's contents once it is acquired (#40)
+- `Eio_fs_unix.set_times`, `mkfifo`, `access`, `realpath` and `open_terminal`, each beneath a directory capability, and `statvfs`'s `transfer_size` (#41)
 
 ### Changed
 

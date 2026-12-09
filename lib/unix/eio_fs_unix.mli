@@ -21,16 +21,20 @@ type statvfs = {
   total_blocks : int64;
   free_blocks : int64;
   available_blocks : int64;
+  transfer_size : int64;
 }
-(** Raw filesystem capacity returned by POSIX [statvfs]. [free_blocks]
-    ([f_bfree]) and [available_blocks] ([f_bavail]) differ by the reserve kept
-    for the privileged user, so a caller needs both to say whether a filesystem
-    is full from an unprivileged writer's position. *)
+(** Raw filesystem capacity returned by POSIX [statvfs]. [block_size] is the
+    fragment size [f_frsize], the unit of [total_blocks] ([f_blocks]),
+    [free_blocks] ([f_bfree]) and [available_blocks] ([f_bavail]);
+    [transfer_size] is [f_bsize], the filesystem's preferred transfer size,
+    which counts nothing. [free_blocks] and [available_blocks] differ by the
+    reserve kept for the privileged user, so a caller needs both to say whether
+    a filesystem is full from an unprivileged writer's position. *)
 
 val statvfs : _ Eio.Path.t -> statvfs
-(** [statvfs path] reports the fragment size, total blocks, free blocks and
-    blocks available to an unprivileged process on the filesystem holding
-    [path]. The call is made on a system thread.
+(** [statvfs path] reports the fragment size, total blocks, free blocks, blocks
+    available to an unprivileged process and the preferred transfer size of the
+    filesystem holding [path]. The call is made on a system thread.
 
     @raise Unix.Unix_error as POSIX [statvfs].
     @raise Invalid_argument if [path] has no native Unix representation. *)
@@ -324,6 +328,79 @@ val exclusive_rename : Eio_fs_sync.Rename.t
     unsupported platforms or filesystems refuse. An existing target, including a
     symbolic link, is never overwritten. *)
 
+val set_times :
+  ?atime:[ `Now | `At of float ] ->
+  ?mtime:[ `Now | `At of float ] ->
+  _ Eio.Path.t ->
+  unit
+(** [set_times ?atime ?mtime path] sets the access and modification times of
+    [path]: [`At t] to [t] seconds since the epoch, to the nanosecond, and
+    [`Now] to the current time. An absent time is left as it is. [path]'s parent
+    is resolved once through its capability, by {!Eio.Path}'s confinement, and
+    [utimensat(2)] runs on that open directory with [AT_SYMLINK_NOFOLLOW], off
+    the calling fiber's thread: a final symbolic link has its own times set,
+    never its target's.
+
+    @raise Eio.Io as {!Eio.Path} does, with [Not_found] for a missing [path].
+    @raise Invalid_argument
+      if [path] has no file name, or its directory is not a POSIX one. *)
+
+val mkfifo : perm:Eio.File.Unix_perm.t -> _ Eio.Path.t -> unit
+(** [mkfifo ~perm path] makes [path] a new FIFO special file with permission
+    bits [perm], less the process's umask, as {!Eio.Path.mkdir} does. [path]'s
+    parent is resolved once through its capability, by {!Eio.Path}'s
+    confinement, and [mkfifoat(2)] runs on that open directory off the calling
+    fiber's thread: an existing [path], a symbolic link included, is never
+    replaced or followed.
+
+    The FIFO opens through {!Eio.Path.open_in} and {!Eio.Path.open_out}, each
+    end in its own fiber: neither open blocks the domain while it waits for the
+    other end.
+
+    @raise Eio.Io
+      as {!Eio.Path} does, with [Already_exists] for an existing [path].
+    @raise Invalid_argument
+      if [path] has no file name, or its directory is not a POSIX one. *)
+
+val access : [ `Read | `Write | `Execute ] list -> _ Eio.Path.t -> bool
+(** [access modes path] is [true] iff the effective user and group may do each
+    of [modes] to [path]; [access [] path] is [true] iff [path] exists. [path]'s
+    parent is resolved once through its capability, by {!Eio.Path}'s
+    confinement, and [faccessat(2)] runs on that open directory with
+    [AT_EACCESS | AT_SYMLINK_NOFOLLOW], off the calling fiber's thread. A final
+    symbolic link is read and its target resolved in turn beneath [path]'s
+    parent through the same capability, never followed by the kernel. A missing
+    [path], a missing or unsearchable parent and a parent that is no directory
+    answer [false], as [access(2)] fails for them. The answer may change before
+    the caller acts on it: where the probe guards an operation, attempt the
+    operation instead.
+
+    @raise Eio.Io
+      as {!Eio.Path} does, with [Permission_denied] for a name or a link target
+      outside the capability, and {!Eio.Fs.Symlink} after 40 links.
+    @raise Invalid_argument
+      if [path], or a link target, has no file name, or its directory is not a
+      POSIX one. *)
+
+val open_terminal :
+  sw:Eio.Switch.t -> _ Eio.Path.t -> Eio_unix.File.rw_ty Eio.Resource.t
+(** [open_terminal ~sw path] is the terminal or console device [path], open for
+    reading and writing until [sw] finishes, never as the process's controlling
+    terminal ([O_NOCTTY]): {!Eio.Path.open_out} makes it the controlling
+    terminal of a Linux session leader that has none, such as PID 1. The open
+    does not wait for a serial line's carrier. [path]'s parent is resolved
+    through its capability, by {!Eio.Path}'s confinement, and a final symbolic
+    link is read and its target resolved again from the link's parent the same
+    way, up to 40 links: a link out of the capability is refused. The descriptor
+    is {!Eio_unix.Resource.fd}'s, for {!Eio_unix.Pty.Tc}.
+
+    @raise Eio.Io
+      as {!Eio.Path} does, with [Not_found] for a missing [path],
+      [Permission_denied] for a link out of the capability and {!Eio.Fs.Symlink}
+      past 40 links.
+    @raise Invalid_argument
+      if [path] has no file name, or its directory is not a POSIX one. *)
+
 val link : existing:_ Eio.Path.t -> _ Eio.Path.t -> unit
 (** [link ~existing path] makes [path] a second name, a hard link, for the file
     [existing]. Each of the two parents is resolved once through its own
@@ -344,6 +421,38 @@ val link : existing:_ Eio.Path.t -> _ Eio.Path.t -> unit
     @raise Invalid_argument
       if either path has no file name, or its directory backend has no
       descriptor. *)
+
+val realpath : 'a Eio.Path.t -> 'a Eio.Path.t
+(** [realpath path] is the canonical name of the file [path] names, beneath
+    [path]'s own capability: every symbolic link along it resolved, and no
+    ["."], [".."] or empty segment left. The name is relative to the
+    capability's directory, [""] for that directory itself, or absolute when
+    [path] or a link along it is.
+
+    A relative [path] is walked from the capability's directory and an absolute
+    one from its ["/"], which a confined capability refuses as {!Eio.Path} does.
+    Each directory is opened from the one before it with [openat(2)] and
+    [O_NOFOLLOW], and a link's target, read with [readlinkat(2)], continues from
+    the link's directory, or from the capability's ["/"] when it is absolute. A
+    [".."] returns to the directory opened before, never past the one the walk
+    started from, and [".."] of ["/"] is ["/"]. The walk runs off the calling
+    fiber's thread. Every component exists, and a name followed by ["/"] is a
+    directory, as for [realpath(3)].
+
+    @raise Eio.Io
+      with {!Eio.Fs.Permission_denied} for an absolute name beneath a capability
+      that refuses ["/"], and carrying {!Outside_capability} for a [".."] past
+      the capability's directory, even where {!Eio.Path} allows it (the
+      unconfined root, for a relative [path]); with {!Eio.Fs.Symlink} after
+      following 40 links, a cycle included; with {!Eio.Fs.Not_found} for a
+      missing component; and as {!Eio_unix.Err.v} classifies any other failure,
+      such as a component followed by more that is not a directory.
+    @raise Invalid_argument if the capability's backend has no descriptor. *)
+
+type Eio.Exn.Backend.t +=
+  | Outside_capability of string
+        (** Why {!realpath} refused a name: a [".."] in it, or in a link along
+            it, climbs past the capability's directory. *)
 
 include module type of Lock
 
