@@ -150,6 +150,7 @@ let () =
           Test_eio_fs_unix.suite;
           Test_lease.suite;
           Test_link.suite;
+          Test_hard_link.suite;
           Test_batch.suite;
           Test_inline.suite;
           Test_volume.suite;

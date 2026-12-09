@@ -24,8 +24,9 @@ is undone completely.
 
 Three more libraries come with the package. `eio-fs.sync` has durable file
 operations, `eio-fs.unix` the calls that only exist on POSIX systems, among them
-a root whose stats, opens, link reads and directory listings run on the calling
-thread rather than a system thread (`Eio_fs_unix.Inline.fs`), and `eio-fs.path`
+a hard link between two directory capabilities (`Eio_fs_unix.link`) and a root
+whose stats, opens, link reads and directory listings run on the calling thread
+rather than a system thread (`Eio_fs_unix.Inline.fs`), and `eio-fs.path`
 lexical operations on paths. A link name ending in a slash keeps the root's
 resolution.
 

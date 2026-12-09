@@ -275,6 +275,27 @@ val exclusive_rename : Eio_fs_sync.Rename.t
     unsupported platforms or filesystems refuse. An existing target, including a
     symbolic link, is never overwritten. *)
 
+val link : existing:_ Eio.Path.t -> _ Eio.Path.t -> unit
+(** [link ~existing path] makes [path] a second name, a hard link, for the file
+    [existing]. Each of the two parents is resolved once through its own
+    capability, by {!Eio.Path}'s confinement, and [linkat(2)] runs on the two
+    open directories with no flags, off the calling fiber's thread: a final
+    symbolic link at [existing] is linked itself, never followed, and an
+    existing [path], a symbolic link included, is never replaced.
+
+    @raise Eio.Io
+      as {!Eio_unix.Err.v} classifies the failure: {!Eio.Fs.Already_exists} when
+      [path] exists, {!Eio.Fs.Not_found} when [existing] or a parent is missing,
+      {!Eio.Fs.Permission_denied} when a parent lies outside its capability,
+      when the system refuses ([EPERM], [EACCES]) and across two filesystems
+      ([EXDEV]), each carrying its {!Eio_unix.Unix_error}, {!Eio.Fs.Symlink}
+      when [existing] has as many links as its filesystem allows ([EMLINK]), and
+      {!Eio.Exn.Not_available} when the filesystem has no hard links
+      ([EOPNOTSUPP]).
+    @raise Invalid_argument
+      if either path has no file name, or its directory backend has no
+      descriptor. *)
+
 type refusal = {
   path : string;  (** The native path of the lock file. *)
   holder : int option;

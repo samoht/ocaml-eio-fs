@@ -281,34 +281,27 @@ external rename_exclusive_at :
 
 module Inline = Inline
 
+(* [path]'s parent directory, resolved once through its capability and held
+   open under [sw] as the authority for the call on its file name, with that
+   name. [who] names the caller in a refusal. *)
+let held_parent ~sw ~who path =
+  match Eio.Path.split path with
+  | Some (parent, name) when name <> "" && name <> "." && name <> ".." -> (
+      let dir = fst (Eio.Path.open_dir ~sw parent) in
+      let file = Eio.Path.open_in ~sw (Eio.Path.of_dir (unwrapped_dir dir)) in
+      match Eio_unix.Resource.fd_opt file with
+      | Some fd -> (fd, name)
+      | None -> invalid_arg (who ^ ": unsupported directory backend"))
+  | _ -> invalid_arg (who ^ ": expected a file name")
+
 module Exclusive_rename = struct
   type t = unit
 
-  let parent path =
-    match Eio.Path.split path with
-    | Some (parent, name) when name <> "" && name <> "." && name <> ".." ->
-        (parent, name)
-    | _ -> invalid_arg "Eio_fs_unix.exclusive_rename: expected a file name"
-
-  let descriptor file =
-    match Eio_unix.Resource.fd_opt file with
-    | Some fd -> fd
-    | None ->
-        invalid_arg
-          "Eio_fs_unix.exclusive_rename: unsupported directory backend"
-
   let rename () source target =
-    let source_parent, source_name = parent source in
-    let target_parent, target_name = parent target in
+    let who = "Eio_fs_unix.exclusive_rename" in
     Eio.Switch.run @@ fun sw ->
-    (* Resolve each parent through its capability once, then keep that open
-       directory as the authority for the atomic operation on its basename. *)
-    let source_dir = Eio.Path.open_dir ~sw source_parent in
-    let target_dir = Eio.Path.open_dir ~sw target_parent in
-    let source_file = Eio.Path.open_in ~sw source_dir in
-    let target_file = Eio.Path.open_in ~sw target_dir in
-    let source_fd = descriptor source_file in
-    let target_fd = descriptor target_file in
+    let source_fd, source_name = held_parent ~sw ~who source in
+    let target_fd, target_name = held_parent ~sw ~who target in
     At.eio_unix_errors @@ fun () ->
     Eio_unix.Fd.use_exn "exclusive rename source" source_fd @@ fun source_fd ->
     Eio_unix.Fd.use_exn "exclusive rename target" target_fd @@ fun target_fd ->
@@ -319,6 +312,17 @@ end
 module Rename_backend = Eio_fs_sync.Rename.Make (Exclusive_rename)
 
 let exclusive_rename = Rename_backend.v ()
+
+let link ~existing path =
+  let who = "Eio_fs_unix.link" in
+  Eio.Switch.run @@ fun sw ->
+  let existing_fd, existing_name = held_parent ~sw ~who existing in
+  let fd, name = held_parent ~sw ~who path in
+  At.eio_unix_errors @@ fun () ->
+  Eio_unix.Fd.use_exn "link existing" existing_fd @@ fun existing_fd ->
+  Eio_unix.Fd.use_exn "link" fd @@ fun fd ->
+  Eio_unix.run_in_systhread ~label:"link" @@ fun () ->
+  At.link_native existing_fd existing_name fd name
 
 module Link = Link
 
