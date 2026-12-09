@@ -206,6 +206,30 @@ let test_with_regular_open_snapshot () =
     "path contains the replacement" "replacement"
     (Eio.Path.load (dir / "one"))
 
+(* [read_at] reads the bytes at an offset, fewer at the file's end and none
+   past it, and moves no position: the same read twice answers the same
+   bytes. An implementation that reads from the descriptor's position, or
+   raises at the end, is red here. *)
+let test_read_at () =
+  with_real_dir @@ fun dir ->
+  Eio.Path.save ~create:(`Exclusive 0o600) (dir / "one") "abcdef";
+  let read offset n =
+    Eio_fs.Nofollow.with_regular (dir / "one") (fun file _ ->
+        let first = Eio_fs.Nofollow.read_at file ~offset n in
+        (first, Eio_fs.Nofollow.read_at file ~offset n))
+  in
+  Alcotest.(check (list (result (pair string string) string)))
+    "the bytes at each offset, twice alike"
+    [
+      Ok ("bcd", "bcd"); Ok ("ef", "ef"); Ok ("", ""); Ok ("", ""); Ok ("", "");
+    ]
+    [ read 1 3; read 4 64; read 6 1; read 9 1; read 0 0 ];
+  Alcotest.check_raises "a negative offset"
+    (Invalid_argument "Eio_fs.Nofollow.read_at: negative offset") (fun () ->
+      match read (-1) 1 with
+      | Ok _ -> Alcotest.fail "read at a negative offset"
+      | Error why -> Alcotest.fail why)
+
 let test_read_nofollow_wipes_a_failed_read () =
   with_real_dir @@ fun dir ->
   Eio.Path.save ~create:(`Exclusive 0o600) (dir / "private") "secret";
@@ -297,6 +321,30 @@ let test_read_nofollow_follows_growth_to_the_bound () =
   | Error `Too_large -> ()
   | Error (`Invalid reason) -> Alcotest.failf "growth was invalid: %s" reason
 
+(* [read] is [with_regular]'s file read whole under the bound: nothing for a
+   missing name, the bytes of a regular file of one link, and a refusal in
+   [with_regular]'s words or for a file past the bound. *)
+let test_read () =
+  with_real_dir @@ fun dir ->
+  Eio.Path.save ~create:(`Exclusive 0o600) (dir / "one") "four";
+  Unix.symlink (snd (dir / "one")) (snd (dir / "link"));
+  let read name = Eio_fs.Nofollow.read ~max_bytes:4 (dir / name) in
+  let pp_error ppf = function
+    | `Invalid why -> Fmt.pf ppf "invalid: %s" why
+    | `Too_large -> Fmt.string ppf "too large"
+  in
+  let read_result =
+    Alcotest.(result (option string) (testable pp_error ( = )))
+  in
+  Alcotest.check read_result "a missing name" (Ok None) (read "absent");
+  Alcotest.check read_result "a regular file" (Ok (Some "four")) (read "one");
+  (* An implementation that follows the link reads [four] here. *)
+  Alcotest.check read_result "a link"
+    (Error (`Invalid "a symbolic link, not a regular file"))
+    (read "link");
+  Eio.Path.save ~create:(`Exclusive 0o600) (dir / "five") "fives";
+  Alcotest.check read_result "past the bound" (Error `Too_large) (read "five")
+
 let suite =
   ( "nofollow",
     [
@@ -326,4 +374,7 @@ let suite =
         test_with_regular;
       Alcotest.test_case "reads an opened snapshot after replacement" `Quick
         test_with_regular_open_snapshot;
+      Alcotest.test_case "reads at an offset" `Quick test_read_at;
+      Alcotest.test_case "reads a regular file whole, none when missing" `Quick
+        test_read;
     ] )

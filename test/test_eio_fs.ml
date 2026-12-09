@@ -677,6 +677,28 @@ let test_directory_close_after_switch_release () =
   expect_closed "read_dir after switch release" (fun () ->
       Eio.Path.read_dir child)
 
+(* A file's head is its first bytes, all of a shorter file, none for a
+   bound of zero or less; a file that does not stand raises. A head that
+   read one chunk alone would cut a file the flow hands over in pieces. *)
+let test_head () =
+  with_fs @@ fun fs ->
+  write fs "f" "abcdef";
+  Alcotest.(check string) "cut" "abcd" (Eio_fs.Path.head (fs / "f") 4);
+  Alcotest.(check string) "exact" "abcdef" (Eio_fs.Path.head (fs / "f") 6);
+  Alcotest.(check string) "shorter" "abcdef" (Eio_fs.Path.head (fs / "f") 64);
+  Alcotest.(check string) "none" "" (Eio_fs.Path.head (fs / "f") 0);
+  Alcotest.(check string) "negative" "" (Eio_fs.Path.head (fs / "f") (-1));
+  let big = String.init 200_000 (fun i -> Char.chr (97 + (i mod 26))) in
+  write fs "big" big;
+  Alcotest.(check string)
+    "past one chunk" (String.sub big 0 150_000)
+    (Eio_fs.Path.head (fs / "big") 150_000);
+  Alcotest.(check bool)
+    "absent raises" true
+    (match Eio_fs.Path.head (fs / "none") 4 with
+    | _ -> false
+    | exception Eio.Io (Eio.Fs.E (Not_found _), _) -> true)
+
 (* Nothing standing at a directory lists as no name; one standing lists its
    own. *)
 let test_entries () =
@@ -689,31 +711,293 @@ let test_entries () =
     "present" [ "a"; "b" ]
     (List.sort String.compare (Eio_fs.Path.entries (fs / "d")))
 
-(* The chain is removed nearest first while empty: the first directory that
-   holds anything ends it and stays, with those after it; one that is gone
-   ends it too. *)
+(* Each entry with its kind, sorted by name: a link is listed as itself,
+   never as what it names, which catches a kind read by a followed stat; a
+   directory nothing stands at lists as no entry. *)
+let test_entry_kinds () =
+  with_fs @@ fun fs ->
+  let kind = Fmt.to_to_string Eio.File.Stat.pp_kind in
+  let kinds p =
+    List.map (fun (n, k) -> (n, kind k)) (Eio_fs.Path.entry_kinds (fs / p))
+  in
+  let entry = Alcotest.(list (pair string string)) in
+  Alcotest.check entry "absent" [] (kinds "none");
+  Eio.Path.mkdirs ~perm:0o700 (fs / "d" / "sub");
+  write fs "d/f" "";
+  Eio.Path.symlink ~link_to:"sub" (fs / "d" / "l");
+  Alcotest.check entry "present"
+    [ ("f", "regular file"); ("l", "symbolic link"); ("sub", "directory") ]
+    (kinds "d")
+
+(* Nothing standing at a path stats as none, a dangling link followed among
+   them; what stands stats as stat(2) or lstat(2) does, the link itself
+   unless it is followed. The inode catches a stat of the link's target
+   where the link's own is asked, and the reverse. *)
+let test_stat_opt () =
+  with_fs @@ fun fs ->
+  let kind = Fmt.to_to_string Eio.File.Stat.pp_kind in
+  let entry = Alcotest.(option (pair string int64)) in
+  let stat_opt ~follow p =
+    Option.map
+      (fun (s : Eio.File.Stat.t) -> (kind s.kind, s.ino))
+      (Eio_fs.Path.stat_opt ~follow (fs / p))
+  in
+  let stat ~follow p =
+    let s = Eio.Path.stat ~follow (fs / p) in
+    Some (kind s.kind, s.ino)
+  in
+  Alcotest.check entry "absent" None (stat_opt ~follow:false "none");
+  write fs "f" "abc";
+  Eio.Path.symlink ~link_to:"f" (fs / "l");
+  Eio.Path.symlink ~link_to:"gone" (fs / "dangling");
+  Alcotest.check entry "a file" (stat ~follow:false "f")
+    (stat_opt ~follow:false "f");
+  Alcotest.check entry "the link itself" (stat ~follow:false "l")
+    (stat_opt ~follow:false "l");
+  Alcotest.check entry "the link followed" (stat ~follow:false "f")
+    (stat_opt ~follow:true "l");
+  Alcotest.check entry "a dangling link"
+    (stat ~follow:false "dangling")
+    (stat_opt ~follow:false "dangling");
+  Alcotest.check entry "a dangling link followed" None
+    (stat_opt ~follow:true "dangling")
+
+(* Each name with its stat, in the order asked: the entry gone since the
+   listing is left out, a link is stat'd as itself unless followed, and a
+   name that leaves the directory is refused before anything is read. The
+   inode catches a stat of the wrong entry, and the order a sort. *)
+let test_stats_of () =
+  with_fs @@ fun fs ->
+  let kind = Fmt.to_to_string Eio.File.Stat.pp_kind in
+  Eio.Path.mkdir ~perm:0o755 (fs / "d");
+  write fs "d/b" "b";
+  write fs "d/a" "a";
+  Eio.Path.symlink ~link_to:"a" (fs / "d" / "l");
+  let ino p = (Eio.Path.stat ~follow:false (fs / p)).ino in
+  let stats ~follow names =
+    List.map
+      (fun (n, (s : Eio.File.Stat.t)) -> (n, kind s.kind, s.ino))
+      (Eio_fs.Path.stats_of ~follow (fs / "d") names)
+  in
+  let entry = Alcotest.(list (triple string string int64)) in
+  Alcotest.check entry "in the order asked, the gone one left out"
+    [ ("b", "regular file", ino "d/b"); ("a", "regular file", ino "d/a") ]
+    (stats ~follow:false [ "b"; "gone"; "a" ]);
+  Alcotest.check entry "the link itself"
+    [ ("l", "symbolic link", ino "d/l") ]
+    (stats ~follow:false [ "l" ]);
+  Alcotest.check entry "the link followed"
+    [ ("l", "regular file", ino "d/a") ]
+    (stats ~follow:true [ "l" ]);
+  List.iter
+    (fun name ->
+      match Eio_fs.Path.stats_of ~follow:false (fs / "d") [ "a"; name ] with
+      | _ -> Alcotest.failf "%S is stat'd" name
+      | exception Invalid_argument _ -> ())
+    [ ".."; "."; ""; "a/../.." ]
+
+(* Each entry of a tree and the tree itself, once, with its own stat: a link
+   is read as a link, never as the file it names, whose size it would give. *)
+let test_stats () =
+  with_fs @@ fun fs ->
+  Eio.Path.mkdirs ~perm:0o700 (fs / "d" / "e");
+  write fs "d/a" "abc";
+  Eio.Path.symlink ~link_to:"../a" (fs / "d" / "e" / "l");
+  let root = snd (fs / "d") in
+  let rel p =
+    if String.equal p root then "."
+    else
+      String.sub p
+        (String.length root + 1)
+        (String.length p - String.length root - 1)
+  in
+  let seen =
+    List.sort compare
+      (List.map
+         (fun (p, (s : Eio.File.Stat.t)) ->
+           match s.kind with
+           | `Directory -> (rel p, "dir", 0)
+           | `Regular_file -> (rel p, "file", Optint.Int63.to_int s.size)
+           | `Symbolic_link -> (rel p, "link", 0)
+           | _ -> (rel p, "other", 0))
+         (Eio_fs.Path.stats (fs / "d")))
+  in
+  Alcotest.(check (list (triple string string int)))
+    "each entry once, links not followed"
+    [ (".", "dir", 0); ("a", "file", 3); ("e", "dir", 0); ("e/l", "link", 0) ]
+    seen
+
+(* The directory and those above it are removed nearest first while empty,
+   [levels] in all (refs/files-backend.c, try_remove_empty_parents): the
+   first directory that holds anything ends it and stays, with those above
+   it; one that is gone ends it too. *)
 let test_remove_empty () =
   with_fs @@ fun fs ->
-  Eio.Path.mkdirs ~perm:0o700 (fs / "a" / "b" / "c");
+  Eio.Path.mkdirs ~perm:0o700 (fs / "a" / "b" / "c" / "d");
   write fs "a/kept" "";
-  let chain = [ fs / "a" / "b" / "c"; fs / "a" / "b"; fs / "a" ] in
   let kind p = Eio.Path.kind ~follow:false p in
-  (match Eio_fs.Path.remove_empty chain with
-  | Ok () -> ()
-  | Error (_, e) -> Alcotest.failf "%a" Eio.Exn.pp e);
+  let removed ~levels p =
+    match Eio_fs.Path.remove_empty ~levels p with
+    | Ok () -> ()
+    | Error (_, e) -> Alcotest.failf "%a" Eio.Exn.pp e
+  in
+  removed ~levels:0 (fs / "a" / "b" / "c" / "d");
+  Alcotest.(check bool)
+    "no level removes nothing" true
+    (kind (fs / "a" / "b" / "c" / "d") = `Directory);
+  (* A removal that climbs past [levels] takes b, which is empty. *)
+  removed ~levels:2 (fs / "a" / "b" / "c" / "d");
+  Alcotest.(check bool)
+    "d gone" true
+    (kind (fs / "a" / "b" / "c" / "d") = `Not_found);
   Alcotest.(check bool) "c gone" true (kind (fs / "a" / "b" / "c") = `Not_found);
+  Alcotest.(check bool)
+    "b stays, past the levels" true
+    (kind (fs / "a" / "b") = `Directory);
+  removed ~levels:5 (fs / "a" / "b");
   Alcotest.(check bool) "b gone" true (kind (fs / "a" / "b") = `Not_found);
   Alcotest.(check bool) "a stays" true (kind (fs / "a") = `Directory);
-  match Eio_fs.Path.remove_empty chain with
-  | Ok () ->
-      Alcotest.(check bool) "a still stays" true (kind (fs / "a") = `Directory)
-  | Error (_, e) -> Alcotest.failf "%a" Eio.Exn.pp e
+  removed ~levels:5 (fs / "a" / "b");
+  Alcotest.(check bool) "a still stays" true (kind (fs / "a") = `Directory)
+
+(* A path's name is formatted as [name] spells it: a formatter that rendered
+   [Eio.Path.pp]'s form instead differs wherever the path has a native one. *)
+let test_pp_name () =
+  with_fs @@ fun fs ->
+  let p = fs / "a" / "b" in
+  Alcotest.(check string)
+    "as name spells it" (Eio_fs.Path.name p)
+    (Fmt.str "%a" Eio_fs.Path.pp_name p)
+
+(* Each file is saved under its own name with its own text: a save that wrote
+   every text to one name, or one text to every name, reads back wrong. A name
+   that is not one segment refuses the whole list before any save, so a list
+   whose last name climbs out of [dir] leaves even its first file unwritten. *)
+let test_save_each () =
+  with_fs @@ fun fs ->
+  Eio.Path.mkdir ~perm:0o700 (fs / "d");
+  Eio_fs.Path.save_each ~create:(`Exclusive 0o600) (fs / "d")
+    [ ("a", "first"); ("b", "second") ];
+  Alcotest.(check (list (pair string string)))
+    "each name holds its text"
+    [ ("a", "first"); ("b", "second") ]
+    (List.map
+       (fun n -> (n, Eio.Path.load (fs / "d" / n)))
+       (List.sort String.compare (Eio.Path.read_dir (fs / "d"))));
+  List.iter
+    (fun name ->
+      Eio.Path.mkdir ~perm:0o700 (fs / "e");
+      (match
+         Eio_fs.Path.save_each ~create:(`Exclusive 0o600) (fs / "e")
+           [ ("kept", "x"); (name, "y") ]
+       with
+      | () -> Alcotest.failf "the name %S was saved" name
+      | exception Invalid_argument _ -> ());
+      Alcotest.(check (list string))
+        (Fmt.str "nothing saved beside %S" name)
+        []
+        (Eio.Path.read_dir (fs / "e"));
+      Eio.Path.rmdir (fs / "e"))
+    [ ""; "."; ".."; "../out"; "a/b" ]
+
+(* Each file with its own text, in the order asked: a file nothing stands at
+   is left out, a load that gave every file one text reads back wrong, and a
+   file that does not read raises, naming it, with no file after it read. A
+   path that leaves the directory is refused before anything is read. *)
+let test_load_each () =
+  with_fs @@ fun fs ->
+  Eio.Path.mkdirs ~perm:0o755 (fs / "d" / "e");
+  write fs "d/b" "second";
+  write fs "d/e/a" "first";
+  Alcotest.(check (list (pair string string)))
+    "in the order asked, the gone one left out"
+    [ ("e/a", "first"); ("b", "second") ]
+    (Eio_fs.Path.load_each (fs / "d") [ "e/a"; "gone"; "b" ]);
+  let opened = ref [] in
+  let schedule =
+    let open Eio_fs.Chaos in
+    Schedule.observing
+      (fun op -> if op.Op.kind = `Open then opened := op.Op.path :: !opened)
+      (Schedule.scripted
+         [
+           {
+             Schedule.trigger = Op_on_path { kind = `Open; path = "d/b" };
+             fault = Fault.Open_error `Eacces;
+           };
+         ])
+  in
+  let chaos = Eio_fs.Chaos.wrap schedule fs in
+  (match Eio_fs.Path.load_each (chaos / "d") [ "e/a"; "b"; "gone" ] with
+  | _ -> Alcotest.fail "a file that does not read is loaded"
+  | exception Eio.Io (Eio.Fs.E (Permission_denied _), _) -> ());
+  Alcotest.(check (list string))
+    "no file opened after the one that does not read" [ "d/e/a"; "d/b" ]
+    (List.rev !opened);
+  List.iter
+    (fun path ->
+      match Eio_fs.Path.load_each (fs / "d") [ "b"; path ] with
+      | _ -> Alcotest.failf "%S is loaded" path
+      | exception Invalid_argument _ -> ())
+    [ ""; "."; ".."; "../b"; "e/../../b"; "/b"; "e//a"; "e/./a" ]
+
+(* Each file is removed, in the order asked, and one nothing stands at is as
+   removed; their directories stay. A file that does not unlink, here one of
+   a directory its owner may not write, raises with the files after it still
+   standing: an unlink that went on past it, or that removed them all first,
+   leaves [c] gone. A path that leaves the directory is refused before
+   anything is removed. *)
+let test_unlink_each () =
+  Eio_main.run @@ fun env ->
+  let tmp = Filename.temp_dir "unlink_each" "" in
+  let at n = Eio.Path.(Eio.Stdenv.fs env / Filename.concat tmp n) in
+  let ro = Filename.concat tmp "d/r" in
+  Fun.protect ~finally:(fun () ->
+      if Sys.file_exists ro then Unix.chmod ro 0o755;
+      Eio.Path.rmtree ~missing_ok:true (at ""))
+  @@ fun () ->
+  let write n s = Eio.Path.save ~create:(`Or_truncate 0o644) (at n) s in
+  let names d = List.sort String.compare (Eio.Path.read_dir (at d)) in
+  Eio.Path.mkdirs ~perm:0o755 (at "d/e");
+  write "d/b" "second";
+  write "d/e/a" "first";
+  Eio_fs.Path.unlink_each (at "d") [ "e/a"; "gone"; "b" ];
+  Alcotest.(check (list string)) "only the directory stays" [ "e" ] (names "d");
+  Alcotest.(check (list string)) "e is emptied" [] (names "d/e");
+  Eio.Path.mkdir ~perm:0o755 (at "d/r");
+  write "d/r/x" "held";
+  write "d/b" "second";
+  write "d/c" "third";
+  Unix.chmod ro 0o555;
+  (match Eio_fs.Path.unlink_each (at "d") [ "b"; "r/x"; "c" ] with
+  | () -> Alcotest.fail "a file of a read-only directory is unlinked"
+  | exception Eio.Io _ -> ());
+  Alcotest.(check (list string))
+    "b removed, c standing after the failure" [ "c"; "e"; "r" ] (names "d");
+  List.iter
+    (fun path ->
+      match Eio_fs.Path.unlink_each (at "d") [ "c"; path ] with
+      | () -> Alcotest.failf "%S is unlinked" path
+      | exception Invalid_argument _ ->
+          Alcotest.(check bool)
+            (Fmt.str "c stands beside %S" path)
+            true
+            (List.mem "c" (names "d")))
+    [ ""; "."; ".."; "../c"; "e/../../c"; "/c"; "e//a"; "e/./a" ]
 
 let suite =
   ( "eio_fs",
     [
+      Alcotest.test_case "head" `Quick test_head;
       Alcotest.test_case "entries" `Quick test_entries;
+      Alcotest.test_case "entry_kinds" `Quick test_entry_kinds;
+      Alcotest.test_case "stat_opt" `Quick test_stat_opt;
+      Alcotest.test_case "stats_of" `Quick test_stats_of;
+      Alcotest.test_case "stats" `Quick test_stats;
+      Alcotest.test_case "save_each" `Quick test_save_each;
+      Alcotest.test_case "load_each" `Quick test_load_each;
+      Alcotest.test_case "unlink_each" `Quick test_unlink_each;
       Alcotest.test_case "remove_empty" `Quick test_remove_empty;
+      Alcotest.test_case "pp_name" `Quick test_pp_name;
       Alcotest.test_case "root close invalidates aliases" `Quick
         test_root_close_invalidates_aliases;
       Alcotest.test_case "directory close then switch release" `Quick
