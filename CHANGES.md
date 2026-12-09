@@ -7,6 +7,7 @@
 ### Added
 
 - `Eio_fs_unix.Batch`, with `lstats` swept in overlapping hops, `remove` and `with_directory` (#31)
+- `Eio_fs_unix.link`, a hard link between two directory capabilities (#34)
 
 ### Changed
 
