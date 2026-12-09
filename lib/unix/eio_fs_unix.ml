@@ -259,11 +259,6 @@ let sync_file file =
           Eio_unix.run_in_systhread ~label:"eio-fs-sync-file" @@ fun () ->
           full_fsync fd)
 
-let rec unwrapped_dir dir =
-  match Eio_fs.Chaos.base_dir dir with
-  | Some base -> unwrapped_dir base
-  | None -> dir
-
 (* The directory beneath every wrapper, the crash model's too, for a lock: a
    flock(2) is kernel state on a descriptor, which neither wrapper models,
    and a file either opens for reading carries none of its base's. *)
@@ -288,7 +283,9 @@ let held_parent ~sw ~who path =
   match Eio.Path.split path with
   | Some (parent, name) when name <> "" && name <> "." && name <> ".." -> (
       let dir = fst (Eio.Path.open_dir ~sw parent) in
-      let file = Eio.Path.open_in ~sw (Eio.Path.of_dir (unwrapped_dir dir)) in
+      let file =
+        Eio.Path.open_in ~sw (Eio.Path.of_dir (At.unwrapped_dir dir))
+      in
       match Eio_unix.Resource.fd_opt file with
       | Some fd -> (fd, name)
       | None -> invalid_arg (who ^ ": unsupported directory backend"))
@@ -1620,265 +1617,9 @@ let set_xattr path name v =
   Eio_unix.run_in_systhread ~label:"eio-fs-set-xattr" @@ fun () ->
   lsetxattr native name v
 
-module Batch = struct
-  open At
-
-  type t =
-    | Native of Eio_unix.Fd.t
-    | Portable of Eio.Fs.dir_ty Eio.Path.t * bool ref
-
-  let v ~sw (dir : [> Eio.Fs.dir_ty ] Eio.Path.t) =
-    let dir = (dir :> Eio.Fs.dir_ty Eio.Path.t) in
-    let opened =
-      match dir with
-      | root, "" -> fst (Eio.Path.open_dir ~sw Eio.Path.(of_dir root / "."))
-      | _ -> fst (Eio.Path.open_dir ~sw dir)
-    in
-    let file = Eio.Path.open_in ~sw (Eio.Path.of_dir (unwrapped_dir opened)) in
-    match Eio_unix.Resource.fd_opt file with
-    | Some fd -> Native fd
-    | None ->
-        let live = ref true in
-        Eio.Switch.on_release sw (fun () -> live := false);
-        Portable (Eio.Path.of_dir (opened :> Eio.Fs.dir_ty Eio.Resource.t), live)
-
-  type op =
-    | Mkdir of { path : string; perm : int }
-    | Create of { path : string; perm : int; contents : string }
-    | Symlink of { path : string; target : string }
-    | Unlink of { path : string; dir : bool }
-    | Rename of { src : string; dst : string }
-    | Link of { src : string; dst : string }
-    | Lstat of string
-
-  type outcome = Done | Stat of Eio.File.Stat.t
-  type error = [ `Refused of string | `Unix of Unix.error * string * string ]
-
-  let pp_error ppf = function
-    | `Refused reason -> Fmt.pf ppf "refused: %s" reason
-    | `Unix (code, call, arg) ->
-        Fmt.pf ppf "%s %s: %s" call arg (Unix.error_message code)
-
-  let hop_count = Atomic.make 0
-  let hops () = Atomic.get hop_count
-
-  let hop fn =
-    Atomic.incr hop_count;
-    Eio_unix.run_in_systhread ~label:"eio-fs-batch" fn
-
-  exception Refused of string
-
-  let fail_refused fmt = Fmt.kstr (fun reason -> raise (Refused reason)) fmt
-
-  (* The parent components and the last one, or a refusal for any path that
-     could name something outside the root. *)
-  let split path =
-    if String.equal path "" then fail_refused "empty path"
-    else if Char.equal path.[0] '/' then fail_refused "%S is absolute" path
-    else if String.contains path '\000' then
-      fail_refused "%S holds a NUL byte" path
-    else
-      let parts = String.split_on_char '/' path in
-      List.iter
-        (function
-          | "" -> fail_refused "%S has an empty component" path
-          | ("." | "..") as c -> fail_refused "%S has a %s component" path c
-          | _ -> ())
-        parts;
-      match List.rev parts with
-      | leaf :: rev_parents -> (List.rev rev_parents, leaf)
-      | [] -> fail_refused "empty path"
-
-  (* The directories one run has opened, by their path beneath the root. A
-     rename or a directory removal may move or delete any of them, so either
-     empties the table. *)
-  type run = {
-    root : Unix.file_descr;
-    dirs : (string, Unix.file_descr) Hashtbl.t;
-  }
-
-  let forget run =
-    Hashtbl.iter (fun _ fd -> Unix.close fd) run.dirs;
-    Hashtbl.reset run.dirs
-
-  (* [parent run path] is the directory holding [path]'s last component and
-     that component, opened one component at a time with O_NOFOLLOW. *)
-  let parent run path =
-    let parents, leaf = split path in
-    let step (fd, prefix) name =
-      let key = if String.equal prefix "" then name else prefix ^ "/" ^ name in
-      match Hashtbl.find_opt run.dirs key with
-      | Some fd -> (fd, key)
-      | None -> (
-          match open_dir_native fd name with
-          | next ->
-              Hashtbl.add run.dirs key next;
-              (next, key)
-          | exception
-              (Unix.Unix_error ((Unix.ELOOP | Unix.ENOTDIR | Unix.EMLINK), _, _)
-               as e) -> (
-              match lstat_native fd name with
-              | { mode; _ }
-                when kind_of_mode (Int64.to_int mode) = `Symbolic_link ->
-                  fail_refused "%S is a symbolic link" key
-              | _ | (exception Unix.Unix_error _) -> raise e))
-    in
-    let fd, _ = List.fold_left step (run.root, "") parents in
-    (fd, leaf)
-
-  let perform run = function
-    | Mkdir { path; perm } ->
-        let dir, leaf = parent run path in
-        mkdir_native dir leaf perm;
-        Done
-    | Create { path; perm; contents } ->
-        let dir, leaf = parent run path in
-        put_native dir leaf perm contents;
-        Done
-    | Symlink { path; target } ->
-        let dir, leaf = parent run path in
-        symlink_native target dir leaf;
-        Done
-    | Unlink { path; dir = is_dir } ->
-        let dir, leaf = parent run path in
-        unlink_native dir leaf is_dir;
-        if is_dir then forget run;
-        Done
-    | Rename { src; dst } ->
-        let src_dir, src_leaf = parent run src in
-        let dst_dir, dst_leaf = parent run dst in
-        rename_native src_dir src_leaf dst_dir dst_leaf;
-        forget run;
-        Done
-    | Link { src; dst } ->
-        let src_dir, src_leaf = parent run src in
-        let dst_dir, dst_leaf = parent run dst in
-        link_native src_dir src_leaf dst_dir dst_leaf;
-        Done
-    | Lstat path ->
-        let dir, leaf = parent run path in
-        Stat (stat_of_raw (lstat_native dir leaf))
-
-  let attempt run op =
-    match perform run op with
-    | outcome -> Ok outcome
-    | exception Refused reason -> Error (`Refused reason)
-    | exception Unix.Unix_error (code, call, arg) ->
-        Error (`Unix (code, call, arg))
-
-  type Eio.Exn.Backend.t += Unsafe_parent of string
-
-  let () =
-    Eio.Exn.Backend.register_pp (fun f -> function
-      | Unsafe_parent reason ->
-          Fmt.string f reason;
-          true
-      | _ -> false)
-
-  let with_parent (input : _ Eio.Path.t) fn =
-    let root, path = (input :> Eio.Fs.dir_ty Eio.Path.t) in
-    let denied reason =
-      raise (Eio.Fs.err (Eio.Fs.Permission_denied (Unsafe_parent reason)))
-    in
-    let parents, leaf =
-      match split path with
-      | parts -> parts
-      | exception Refused reason -> denied reason
-    in
-    let rec descend (dir : Eio.Fs.dir_ty Eio.Path.t) = function
-      | [] -> fn Eio.Path.(dir / leaf)
-      | name :: rest ->
-          let next = Eio.Path.(dir / name) in
-          let before = Eio.Path.stat ~follow:false next in
-          if before.kind <> `Directory then
-            Fmt.kstr denied "%S has a non-directory parent" path;
-          Eio.Path.with_open_dir next (fun held ->
-              let after = Eio.Path.stat ~follow:false held in
-              if
-                not
-                  (Int64.equal before.dev after.dev
-                  && Int64.equal before.ino after.ino
-                  && after.kind = `Directory)
-              then Fmt.kstr denied "%S changed while opening its parent" path;
-              descend (held :> Eio.Fs.dir_ty Eio.Path.t) rest)
-    in
-    match parents with
-    | [] ->
-        Eio.Path.with_open_dir
-          Eio.Path.(of_dir root / ".")
-          (fun held -> descend (held :> Eio.Fs.dir_ty Eio.Path.t) [])
-    | _ -> descend (Eio.Path.of_dir root) parents
-
-  let portable root = function
-    | Mkdir { path; perm } ->
-        with_parent Eio.Path.(root / path) (Eio.Path.mkdir ~perm);
-        Done
-    | Create { path; perm; contents } ->
-        with_parent
-          Eio.Path.(root / path)
-          (fun p ->
-            Eio.Path.save ~follow:false ~create:(`Exclusive perm) p contents);
-        Done
-    | Symlink { path; target } ->
-        with_parent Eio.Path.(root / path) (Eio.Path.symlink ~link_to:target);
-        Done
-    | Unlink { path; dir } ->
-        with_parent
-          Eio.Path.(root / path)
-          (fun p ->
-            if dir then Eio.Path.rmdir p
-            else if Eio.Path.kind ~follow:false p = `Directory then
-              raise (Unix.Unix_error (Unix.EISDIR, "unlink", path))
-            else Eio.Path.unlink p);
-        Done
-    | Rename { src; dst } ->
-        with_parent
-          Eio.Path.(root / src)
-          (fun src -> with_parent Eio.Path.(root / dst) (Eio.Path.rename src));
-        Done
-    | Link _ -> fail_refused "hard links require a native directory"
-    | Lstat path ->
-        with_parent
-          Eio.Path.(root / path)
-          (fun p -> Stat (Eio.Path.stat ~follow:false p))
-
-  let portable_attempt root op =
-    match portable root op with
-    | outcome -> Ok outcome
-    | exception Refused reason -> Error (`Refused reason)
-    | exception Unix.Unix_error (code, call, arg) ->
-        Error (`Unix (code, call, arg))
-    | exception Eio.Io (Eio.Fs.E (Eio.Fs.Already_exists _), _) ->
-        Error (`Unix (Unix.EEXIST, "batch", ""))
-    | exception Eio.Io (Eio.Fs.E (Eio.Fs.Not_found _), _) ->
-        Error (`Unix (Unix.ENOENT, "batch", ""))
-    | exception Eio.Io (Eio.Fs.E (Eio.Fs.Permission_denied _), _) ->
-        Error (`Unix (Unix.EACCES, "batch", ""))
-    | exception Eio.Io (err, _) ->
-        Error (`Refused (Fmt.str "%a" Eio.Exn.pp_err err))
-
-  let run t ops =
-    match (t, ops) with
-    | _, [] -> []
-    | Portable (_, live), _ when not !live ->
-        invalid_arg "Eio_fs_unix.Batch.run: switch finished"
-    | Portable (root, _), ops -> List.map (portable_attempt root) ops
-    | Native fd, ops ->
-        Eio_unix.Fd.use_exn "Eio_fs_unix.Batch.run" fd @@ fun root ->
-        hop @@ fun () ->
-        let run = { root; dirs = Hashtbl.create 16 } in
-        Fun.protect
-          ~finally:(fun () -> forget run)
-          (fun () ->
-            List.rev
-              (List.fold_left (fun acc op -> attempt run op :: acc) [] ops))
-end
+module Batch = Batch
 
 type removed = { entries : int; bytes : int; refused : string list }
-
-(* Four hops at once make most of the gain in a tree's time: eight spend half
-   as much system time again on the volume's locks. *)
-let remove_workers = 4
 
 (* A removal under way: a directory goes in hops of its own, its entries
    stated in one and unlinked in the next, so a tree costs a few hops per
@@ -1983,7 +1724,7 @@ let remove_tree ?(grant = false) ?last (path : [> Eio.Fs.dir_ty ] Eio.Path.t) =
     {
       root;
       grant;
-      workers = Eio.Semaphore.make remove_workers;
+      workers = Eio.Semaphore.make Batch.hops_at_once;
       entries = 0;
       bytes = 0;
       refusals = [];

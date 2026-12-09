@@ -79,3 +79,7 @@ val stat_of_raw : raw_stat -> Eio.File.Stat.t
 val eio_unix_errors : (unit -> 'a) -> 'a
 (** [eio_unix_errors fn] is [fn ()], with Unix errors converted to Eio errors.
 *)
+
+val unwrapped_dir : Eio.Fs.dir_ty Eio.Resource.t -> Eio.Fs.dir_ty Eio.Resource.t
+(** [unwrapped_dir dir] is the directory beneath every {!Eio_fs.Chaos} wrapper
+    of [dir], whose descriptor these calls take. *)
