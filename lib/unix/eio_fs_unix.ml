@@ -608,7 +608,8 @@ and removed_tree r b (rel, perm) =
       removed_entries r b (List.map (fun n -> rel ^ "/" ^ n) names)
       && removed_dir r b rel
 
-let remove_tree ?(grant = false) ?last (path : [> Eio.Fs.dir_ty ] Eio.Path.t) =
+let remove_tree ?(grant = false) ?(keep_root = false) ?last
+    (path : [> Eio.Fs.dir_ty ] Eio.Path.t) =
   let root = (path :> Eio.Fs.dir_ty Eio.Path.t) in
   let r =
     {
@@ -631,9 +632,10 @@ let remove_tree ?(grant = false) ?last (path : [> Eio.Fs.dir_ty ] Eio.Path.t) =
      match Eio.Path.stat ~follow:false root with
      | { kind = `Directory; perm; _ } ->
          granted r root perm;
-         if Eio.Switch.run contents then (
+         if Eio.Switch.run contents && not keep_root then (
            Eio.Path.rmdir root;
            counted r 0)
+     | _ when keep_root -> ignore (refuse r root "not a directory")
      | { size; _ } ->
          Eio.Path.unlink root;
          counted r (Optint.Int63.to_int size)
@@ -641,6 +643,11 @@ let remove_tree ?(grant = false) ?last (path : [> Eio.Fs.dir_ty ] Eio.Path.t) =
   | () | (exception Eio.Io (Eio.Fs.E (Not_found _), _)) -> ()
   | exception Eio.Io (err, _) -> ignore (refuse_io r root err));
   { entries = r.entries; bytes = r.bytes; refused = List.rev r.refusals }
+
+let remove_tree_exn ?grant ?last path =
+  match (remove_tree ?grant ?last path).refused with
+  | [] -> ()
+  | refused -> failwith (String.concat "; " refused)
 
 let unix_error = function
   | Eio.Io
