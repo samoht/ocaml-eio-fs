@@ -1,5 +1,6 @@
 (** What the cases of this executable share: a fresh directory, another process
-    holding a lock, and how a process ended. *)
+    holding a lock, how a process ended, and a fresh session opening a terminal.
+*)
 
 val with_real_dir_env :
   (Eio_unix.Stdenv.base -> Eio.Fs.dir_ty Eio.Path.t -> 'a) -> 'a
@@ -22,3 +23,12 @@ val holding_process :
 
 val status : [ `Exited of int | `Signaled of int ] Alcotest.testable
 (** [status] compares how a process ended. *)
+
+val no_ctty_arg : string
+(** [no_ctty_arg] is the argument that runs this executable as
+    {!open_without_ctty}. *)
+
+val open_without_ctty : string -> 'a
+(** [open_without_ctty name] starts a new session, opens the terminal device
+    [name] with {!Eio_fs_unix.open_terminal}, and exits 0 when the session has
+    no controlling terminal after the open, 1 when it has one. *)

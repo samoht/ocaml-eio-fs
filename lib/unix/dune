@@ -6,7 +6,7 @@
 (library
  (name eio_fs_unix)
  (public_name eio-fs.unix)
- (private_modules at inline lock posix)
+ (private_modules at inline lock posix realpath)
  (foreign_stubs
   (language c)
   (names eio_fs_unix_stubs)

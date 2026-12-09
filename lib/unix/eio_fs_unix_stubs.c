@@ -27,7 +27,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 #include <sys/file.h>
+#include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <time.h>
 #include <unistd.h>
@@ -544,6 +546,7 @@ CAMLprim value caml_eio_fs_statvfs(value path_v)
 {
   CAMLparam1(path_v);
   CAMLlocal5(result, block_size, total_blocks, free_blocks, available_blocks);
+  CAMLlocal1(transfer_size);
   mlsize_t path_len = caml_string_length(path_v);
   const char *ocaml_path = String_val(path_v);
   if (memchr(ocaml_path, '\0', path_len) != NULL)
@@ -568,11 +571,13 @@ CAMLprim value caml_eio_fs_statvfs(value path_v)
   total_blocks = caml_copy_int64((int64_t)buf.f_blocks);
   free_blocks = caml_copy_int64((int64_t)buf.f_bfree);
   available_blocks = caml_copy_int64((int64_t)buf.f_bavail);
-  result = caml_alloc_tuple(4);
+  transfer_size = caml_copy_int64((int64_t)buf.f_bsize);
+  result = caml_alloc_tuple(5);
   Store_field(result, 0, block_size);
   Store_field(result, 1, total_blocks);
   Store_field(result, 2, free_blocks);
   Store_field(result, 3, available_blocks);
+  Store_field(result, 4, transfer_size);
   CAMLreturn(result);
 }
 
@@ -1330,6 +1335,131 @@ CAMLprim value caml_eio_fs_batch_link(value srcfd_v, value src_v,
   if (r == -1)
     caml_unix_error(saved_errno, "linkat", dst_v);
   CAMLreturn(Val_unit);
+}
+
+/* [v] is Eio_fs_unix.native_time: the constant constructors Omit and Now,
+   or At of a boxed double, seconds since the epoch split into whole seconds
+   and nanoseconds, the fraction rounded to the nearest nanosecond. */
+static void eio_fs_timespec(value v, struct timespec *ts)
+{
+  if (Is_long(v)) {
+    ts->tv_sec = 0;
+    ts->tv_nsec = Long_val(v) == 0 ? UTIME_OMIT : UTIME_NOW;
+    return;
+  }
+  double t = Double_val(Field(v, 0));
+  double s = floor(t);
+  long ns = lround((t - s) * 1e9);
+  if (ns >= 1000000000L) {
+    s += 1.;
+    ns -= 1000000000L;
+  }
+  ts->tv_sec = (time_t)s;
+  ts->tv_nsec = ns;
+}
+
+/* utimensat(2) on [name] beneath [dirfd], never following a final link. */
+CAMLprim value caml_eio_fs_set_times(value dirfd_v, value name_v,
+                                     value atime_v, value mtime_v)
+{
+  CAMLparam4(dirfd_v, name_v, atime_v, mtime_v);
+  caml_unix_check_path(name_v, "utimensat");
+  struct timespec times[2];
+  eio_fs_timespec(atime_v, &times[0]);
+  eio_fs_timespec(mtime_v, &times[1]);
+  char *name = caml_stat_strdup(String_val(name_v));
+  int r;
+  caml_release_runtime_system();
+  r = utimensat(Int_val(dirfd_v), name, times, AT_SYMLINK_NOFOLLOW);
+  int saved_errno = errno;
+  caml_acquire_runtime_system();
+  caml_stat_free(name);
+  if (r == -1)
+    caml_unix_error(saved_errno, "utimensat", name_v);
+  CAMLreturn(Val_unit);
+}
+
+/* mkfifoat(2) of [name] beneath [dirfd], which refuses an existing name. */
+CAMLprim value caml_eio_fs_mkfifo(value dirfd_v, value name_v, value perm_v)
+{
+  CAMLparam3(dirfd_v, name_v, perm_v);
+  caml_unix_check_path(name_v, "mkfifoat");
+  char *name = caml_stat_strdup(String_val(name_v));
+  int r;
+  caml_release_runtime_system();
+  r = mkfifoat(Int_val(dirfd_v), name, (mode_t)Int_val(perm_v));
+  int saved_errno = errno;
+  caml_acquire_runtime_system();
+  caml_stat_free(name);
+  if (r == -1)
+    caml_unix_error(saved_errno, "mkfifoat", name_v);
+  CAMLreturn(Val_unit);
+}
+
+/* The permission [name] beneath [dirfd] grants the effective user, never
+   following a symbolic link: fstatat(2) tells a link, answered as
+   Val_int(2) for the caller to resolve through its capability, and
+   faccessat(2) with AT_EACCESS answers the rest, Val_int(0) granted and
+   Val_int(1) refused. [mode_v] holds the bits 1 read, 2 write and
+   4 execute; none asks existence. AT_SYMLINK_NOFOLLOW keeps a link that
+   replaced [name] since the fstatat unfollowed. */
+CAMLprim value caml_eio_fs_access(value dirfd_v, value name_v, value mode_v)
+{
+  CAMLparam3(dirfd_v, name_v, mode_v);
+  caml_unix_check_path(name_v, "faccessat");
+  int bits = Int_val(mode_v);
+  int mode = F_OK;
+  if (bits & 1)
+    mode |= R_OK;
+  if (bits & 2)
+    mode |= W_OK;
+  if (bits & 4)
+    mode |= X_OK;
+  char *name = caml_stat_strdup(String_val(name_v));
+  struct stat st;
+  int answer = 0, saved_errno = 0;
+  const char *call = "fstatat";
+  caml_release_runtime_system();
+  if (fstatat(Int_val(dirfd_v), name, &st, AT_SYMLINK_NOFOLLOW) == -1)
+    saved_errno = errno;
+  else if (S_ISLNK(st.st_mode))
+    answer = 2;
+  else if (faccessat(Int_val(dirfd_v), name, mode,
+                     AT_EACCESS | AT_SYMLINK_NOFOLLOW) == -1) {
+    if (errno == EACCES || errno == EROFS || errno == ETXTBSY)
+      answer = 1;
+    else {
+      saved_errno = errno;
+      call = "faccessat";
+    }
+  }
+  caml_acquire_runtime_system();
+  caml_stat_free(name);
+  if (saved_errno != 0)
+    caml_unix_error(saved_errno, call, name_v);
+  CAMLreturn(Val_int(answer));
+}
+
+/* Opens the terminal [name] beneath [dirfd] for reading and writing, never as
+   the process's controlling terminal (O_NOCTTY) and never through a final
+   symbolic link (O_NOFOLLOW: ELOOP, EMLINK on FreeBSD). O_NONBLOCK keeps the
+   open from waiting for a serial line's carrier; it is cleared once open, so
+   the descriptor is blocking as an Eio backend expects to find it. */
+CAMLprim value caml_eio_fs_open_terminal(value dirfd_v, value name_v)
+{
+  CAMLparam2(dirfd_v, name_v);
+  caml_unix_check_path(name_v, "openat");
+  int fd = openat(Int_val(dirfd_v), String_val(name_v),
+                  O_RDWR | O_NOCTTY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
+  if (fd == -1)
+    caml_unix_error(errno, "openat", name_v);
+  int flags = fcntl(fd, F_GETFL);
+  if (flags == -1 || fcntl(fd, F_SETFL, flags & ~O_NONBLOCK) == -1) {
+    int saved_errno = errno;
+    close(fd);
+    caml_unix_error(saved_errno, "fcntl", name_v);
+  }
+  CAMLreturn(Val_int(fd));
 }
 
 /* The result is a block of 15 fields in the order of Batch.raw_stat: ten

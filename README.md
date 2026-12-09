@@ -24,11 +24,16 @@ is undone completely.
 
 Three more libraries come with the package. `eio-fs.sync` has durable file
 operations, `eio-fs.unix` the calls that only exist on POSIX systems, among them
-a hard link between two directory capabilities (`Eio_fs_unix.link`) and a root
-whose stats, opens, link reads and directory listings run on the calling thread
-rather than a system thread (`Eio_fs_unix.Inline.fs`), and `eio-fs.path`
-lexical operations on paths. A link name ending in a slash keeps the root's
-resolution.
+a hard link between two directory capabilities (`Eio_fs_unix.link`), a file's
+access and modification times set beneath one (`Eio_fs_unix.set_times`), a FIFO
+made beneath one (`Eio_fs_unix.mkfifo`), the permission the effective user
+holds on a file beneath one (`Eio_fs_unix.access`), a path's symbolic links
+resolved beneath its capability to a canonical name (`Eio_fs_unix.realpath`), a
+terminal device opened beneath one that never becomes the controlling terminal
+(`Eio_fs_unix.open_terminal`), and a root whose stats, opens, link reads and
+directory listings run on the calling thread rather than a system thread
+(`Eio_fs_unix.Inline.fs`), and `eio-fs.path` lexical operations on paths. A
+link name ending in a slash keeps the root's resolution.
 
 ## Installation
 

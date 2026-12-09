@@ -90,3 +90,10 @@ let rec unwrapped_dir dir =
   match Eio_fs.Chaos.base_dir dir with
   | Some base -> unwrapped_dir base
   | None -> dir
+
+let held_dir ~sw ~who path =
+  let dir = fst (Eio.Path.open_dir ~sw path) in
+  let file = Eio.Path.open_in ~sw (Eio.Path.of_dir (unwrapped_dir dir)) in
+  match Eio_unix.Resource.fd_opt file with
+  | Some fd -> fd
+  | None -> invalid_arg (who ^ ": unsupported directory backend")

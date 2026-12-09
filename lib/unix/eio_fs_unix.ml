@@ -80,6 +80,7 @@ type statvfs = {
   total_blocks : int64;
   free_blocks : int64;
   available_blocks : int64;
+  transfer_size : int64;
 }
 
 external statvfs_native : string -> statvfs = "caml_eio_fs_statvfs"
@@ -307,19 +308,12 @@ external rename_exclusive_at :
 
 module Inline = Inline
 
-(* [path]'s parent directory, resolved once through its capability and held
-   open under [sw] as the authority for the call on its file name, with that
-   name. [who] names the caller in a refusal. *)
+(* [path]'s parent directory, held as the authority for the call on its file
+   name, with that name. *)
 let held_parent ~sw ~who path =
   match Eio.Path.split path with
-  | Some (parent, name) when name <> "" && name <> "." && name <> ".." -> (
-      let dir = fst (Eio.Path.open_dir ~sw parent) in
-      let file =
-        Eio.Path.open_in ~sw (Eio.Path.of_dir (At.unwrapped_dir dir))
-      in
-      match Eio_unix.Resource.fd_opt file with
-      | Some fd -> (fd, name)
-      | None -> invalid_arg (who ^ ": unsupported directory backend"))
+  | Some (parent, name) when name <> "" && name <> "." && name <> ".." ->
+      (At.held_dir ~sw ~who parent, name)
   | _ -> invalid_arg (who ^ ": expected a file name")
 
 module Exclusive_rename = struct
@@ -351,6 +345,138 @@ let link ~existing path =
   Eio_unix.Fd.use_exn "link" fd @@ fun fd ->
   Eio_unix.run_in_systhread ~label:"link" @@ fun () ->
   At.link_native existing_fd existing_name fd name
+
+(* A time as utimensat(2) takes it: UTIME_OMIT, UTIME_NOW or a time. *)
+type native_time = Omit | Now | At of float
+
+external set_times_native :
+  Unix.file_descr -> string -> native_time -> native_time -> unit
+  = "caml_eio_fs_set_times"
+
+let native_time = function
+  | None -> Omit
+  | Some `Now -> Now
+  | Some (`At t) -> At t
+
+let set_times ?atime ?mtime path =
+  let who = "Eio_fs_unix.set_times" in
+  Eio.Switch.run @@ fun sw ->
+  let fd, name = held_parent ~sw ~who path in
+  At.eio_unix_errors @@ fun () ->
+  Eio_unix.Fd.use_exn "set_times" fd @@ fun fd ->
+  Eio_unix.run_in_systhread ~label:"set times" @@ fun () ->
+  set_times_native fd name (native_time atime) (native_time mtime)
+
+external mkfifo_native : Unix.file_descr -> string -> int -> unit
+  = "caml_eio_fs_mkfifo"
+
+let mkfifo ~perm path =
+  let who = "Eio_fs_unix.mkfifo" in
+  Eio.Switch.run @@ fun sw ->
+  let fd, name = held_parent ~sw ~who path in
+  At.eio_unix_errors @@ fun () ->
+  Eio_unix.Fd.use_exn "mkfifo" fd @@ fun fd ->
+  Eio_unix.run_in_systhread ~label:"mkfifo" @@ fun () ->
+  mkfifo_native fd name perm
+
+(* What faccessat(2) answers for one name: 0 granted, 1 refused, 2 a
+   symbolic link, left to the caller to resolve through the capability. *)
+external access_native : Unix.file_descr -> string -> int -> int
+  = "caml_eio_fs_access"
+
+(* The links one resolution follows before it fails, as the kernel's
+   MAXSYMLINKS on Linux. *)
+let max_follows = 40
+
+let access_bits =
+  List.fold_left
+    (fun bits -> function
+      | `Read -> bits lor 1 | `Write -> bits lor 2 | `Execute -> bits lor 4)
+    0
+
+(* A file access(2) cannot reach answers false: absent, beneath a missing
+   or unsearchable parent, or beneath a parent that is no directory. A
+   capability's refusal is no kernel EACCES and raises. *)
+let unreached = function
+  | Eio.Fs.E (Not_found _) -> true
+  | Eio.Fs.E (Permission_denied (Eio_unix.Unix_error (Unix.EACCES, _, _))) ->
+      true
+  | Eio.Exn.X (Eio_unix.Unix_error (Unix.ENOTDIR, _, _)) -> true
+  | _ -> false
+
+let access modes path =
+  let who = "Eio_fs_unix.access" in
+  let bits = access_bits modes in
+  let rec probe follows path =
+    let answer =
+      Eio.Switch.run @@ fun sw ->
+      let fd, name = held_parent ~sw ~who path in
+      At.eio_unix_errors @@ fun () ->
+      Eio_unix.Fd.use_exn "access" fd @@ fun fd ->
+      Eio_unix.run_in_systhread ~label:"access" @@ fun () ->
+      match access_native fd name bits with
+      | 0 -> `Granted
+      | 1 -> `Refused
+      | _ -> `Link (At.readlink_native fd name)
+    in
+    match answer with
+    | `Granted -> true
+    | `Refused -> false
+    | `Link _ when follows = 0 ->
+        raise
+          (Eio_unix.Err.v Unix.ELOOP "access" (Fmt.str "%a" Eio.Path.pp path))
+    | `Link target -> (
+        match Eio.Path.split path with
+        | Some (parent, _) -> probe (follows - 1) Eio.Path.(parent / target)
+        | None -> invalid_arg (who ^ ": expected a file name"))
+  in
+  match probe max_follows path with
+  | answer -> answer
+  | exception Eio.Io (err, _) when unreached err -> false
+
+type Eio.Exn.Backend.t += Outside_capability = Realpath.Outside_capability
+
+let realpath = Realpath.resolve
+
+external open_terminal_native : Unix.file_descr -> string -> Unix.file_descr
+  = "caml_eio_fs_open_terminal"
+
+(* The open runs on the domain, as eio_posix's own does: O_NONBLOCK keeps it
+   from waiting on the device, and a descriptor opened in a system thread
+   whose fiber is cancelled meanwhile would be lost. A final link is read and
+   its target resolved again from the link's parent through the capability. *)
+let open_terminal ~sw path =
+  let who = "Eio_fs_unix.open_terminal" in
+  let rec resolve follows path =
+    let opened =
+      Eio.Switch.run @@ fun parent_sw ->
+      let dir, name = held_parent ~sw:parent_sw ~who path in
+      At.eio_unix_errors @@ fun () ->
+      Eio_unix.Fd.use_exn "open_terminal" dir @@ fun dir ->
+      match open_terminal_native dir name with
+      | fd -> `Fd fd
+      | exception (Unix.Unix_error ((ELOOP | EMLINK), _, _) as e) -> (
+          match At.readlink_native dir name with
+          | target -> `Link target
+          | exception Unix.Unix_error _ -> raise e)
+    in
+    match opened with
+    | `Fd fd -> fd
+    | `Link _ when follows = max_follows ->
+        raise (Eio_unix.Err.v ELOOP "openat" (Fmt.str "%a" Eio.Path.pp path))
+    | `Link target -> (
+        match Eio.Path.split path with
+        | Some (parent, _) -> resolve (follows + 1) Eio.Path.(parent / target)
+        | None -> invalid_arg (who ^ ": expected a file name"))
+  in
+  let fd = resolve 0 path in
+  match Eio.Switch.check sw with
+  | () ->
+      (Eio_unix.File.import_rw ~sw ~close_unix:true fd
+        :> Eio_unix.File.rw_ty Eio.Resource.t)
+  | exception e ->
+      (try Unix.close fd with Unix.Unix_error _ -> ());
+      raise e
 
 module Link = Link
 include Lock

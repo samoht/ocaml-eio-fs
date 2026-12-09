@@ -83,3 +83,11 @@ val eio_unix_errors : (unit -> 'a) -> 'a
 val unwrapped_dir : Eio.Fs.dir_ty Eio.Resource.t -> Eio.Fs.dir_ty Eio.Resource.t
 (** [unwrapped_dir dir] is the directory beneath every {!Eio_fs.Chaos} wrapper
     of [dir], whose descriptor these calls take. *)
+
+val held_dir : sw:Eio.Switch.t -> who:string -> _ Eio.Path.t -> Eio_unix.Fd.t
+(** [held_dir ~sw ~who path] is the descriptor of the directory [path], resolved
+    once through its capability and held open under [sw], the authority these
+    calls take.
+
+    @raise Invalid_argument
+      naming [who] if the directory's backend has no descriptor. *)
