@@ -1,3 +1,36 @@
+(* The calls relative to a directory descriptor (the *at family), each
+   confined to one component and never following a symbolic link: {!Link}
+   makes one per system-thread hop, {!Batch} many. *)
+
+external open_dir_native : Unix.file_descr -> string -> Unix.file_descr
+  = "caml_eio_fs_batch_open_dir"
+
+external open_file_native : Unix.file_descr -> string -> Unix.file_descr
+  = "caml_eio_fs_batch_open_file"
+
+external put_native : Unix.file_descr -> string -> int -> string -> unit
+  = "caml_eio_fs_batch_create"
+
+external mkdir_native : Unix.file_descr -> string -> int -> unit
+  = "caml_eio_fs_batch_mkdir"
+
+external symlink_native : string -> Unix.file_descr -> string -> unit
+  = "caml_eio_fs_batch_symlink"
+
+external readlink_native : Unix.file_descr -> string -> string
+  = "caml_eio_fs_batch_readlink"
+
+external unlink_native : Unix.file_descr -> string -> bool -> unit
+  = "caml_eio_fs_batch_unlink"
+
+external rename_native :
+  Unix.file_descr -> string -> Unix.file_descr -> string -> unit
+  = "caml_eio_fs_batch_rename"
+
+external link_native :
+  Unix.file_descr -> string -> Unix.file_descr -> string -> unit
+  = "caml_eio_fs_batch_link"
+
 type raw_stat = {
   dev : int64;
   ino : int64;
@@ -14,29 +47,8 @@ type raw_stat = {
   ctime : float;
 }
 
-(* [openat(O_RDONLY | O_DIRECTORY | O_NOFOLLOW)]. *)
-external open_dir : Unix.file_descr -> string -> Unix.file_descr
-  = "caml_eio_fs_batch_open_dir"
-
-(* [openat(O_RDONLY | O_NOFOLLOW | O_NONBLOCK)]. *)
-external open_leaf : Unix.file_descr -> string -> Unix.file_descr
-  = "caml_eio_fs_open_leaf"
-
-external mkdir : Unix.file_descr -> string -> int -> unit
-  = "caml_eio_fs_batch_mkdir"
-
-external symlink : string -> Unix.file_descr -> string -> unit
-  = "caml_eio_fs_batch_symlink"
-
-external read_link : Unix.file_descr -> string -> string
-  = "caml_eio_fs_readlinkat"
-
-(* [fstatat(AT_SYMLINK_NOFOLLOW)]. *)
-external lstat : Unix.file_descr -> string -> raw_stat
+external lstat_native : Unix.file_descr -> string -> raw_stat
   = "caml_eio_fs_batch_lstat"
-
-(* [fstat], its times to the nanosecond as Eio's own stat has them. *)
-external fstat : Unix.file_descr -> raw_stat = "caml_eio_fs_fstat"
 
 let kind_of_mode mode =
   match mode land 0o170000 with
@@ -67,3 +79,9 @@ let stat_of_raw (r : raw_stat) : Eio.File.Stat.t =
     mtime = r.mtime;
     ctime = r.ctime;
   }
+
+let eio_unix_errors fn =
+  match fn () with
+  | value -> value
+  | exception Unix.Unix_error (code, operation, argument) ->
+      raise (Eio_unix.Err.v code operation argument)

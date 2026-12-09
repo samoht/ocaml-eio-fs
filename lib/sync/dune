@@ -1,4 +1,7 @@
+; eio-fs.sync: portable durability and bounded atomic publication. It remains
+; unikernel-safe; the POSIX fallback lives in eio-fs.unix.
+
 (library
  (name eio_fs_sync)
- (package eio-fs)
+ (public_name eio-fs.sync)
  (libraries hermetic cstruct eio fmt optint))

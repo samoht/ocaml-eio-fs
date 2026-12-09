@@ -1,16 +1,19 @@
 (test
  (name test)
- (package eio-fs)
  (libraries
   eio
   eio.mock
   eio_main
-  eio-fs.mem
-  eio-fs.chaos
-  eio-fs
-  eio_fs_sync
+  eio_fs
+  eio-fs.sync
+  eio-fs.unix
   cstruct
-  posix
+  optint
   alcotest
-  fmt
   unix))
+
+(rule
+ (alias append-tail)
+ (package eio-fs)
+ (action
+  (run %{exe:test.exe} test "^append_tail$" --color=never --compact)))

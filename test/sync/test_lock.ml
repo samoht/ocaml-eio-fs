@@ -3,7 +3,7 @@
    raise in the body leaves the section usable, and that a runner which cannot
    enter says so in the section's own vocabulary. *)
 
-module Lock = Eio_fs.Sync.Lock
+module Lock = Eio_fs_sync.Lock
 
 (* [none] adds no exclusion, so what it owes the caller is not to get in the
    way: run the section and answer what the section answered. *)
@@ -60,7 +60,11 @@ let test_a_raise_leaves_the_section_usable () =
     "the section is still there" 7
     (Lock.use section (fun () -> 7))
 
-(* A runner that cannot enter raises [Unavailable]. *)
+(* A runner that cannot enter has no answer to give at the section's result
+   type, so it raises -- and it raises [Unavailable], the one exception a
+   backend-free component on the other side can name. A component whose
+   interface promises a result catches this and reports it; anything else
+   would travel out through that promise. *)
 module Refusing = struct
   type t = string
 

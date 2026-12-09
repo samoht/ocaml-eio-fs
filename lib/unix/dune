@@ -1,28 +1,27 @@
+; eio-fs.unix: the POSIX durability barrier at full platform strength,
+; advisory file locking, and filesystem capacity. A separate library so the
+; portable machinery (eio-fs.sync) and the in-memory backend stay free of
+; unix.
+
 (library
  (name eio_fs_unix)
  (public_name eio-fs.unix)
- (enabled_if
-  (= %{os_type} Unix))
- (private_modules lock at regular inline)
+ (private_modules at inline)
  (foreign_stubs
   (language c)
   (names eio_fs_unix_stubs)
   (flags
-   (:standard
-    -std=gnu11
-    -Wall
-    -Wextra
-    (:include c_werror.sexp))))
+   (:standard -std=gnu11 -Wall -Wextra -Werror)))
  (libraries
   eio
   eio.unix
   eio-fs
-  eio_fs_path
-  eio_fs_sync
-  eio_fs_internal
+  eio-fs.path
+  eio-fs.sync
   cstruct
   fmt
   optint
+  threads.posix
   unix)
  (c_library_flags
   (:standard
@@ -41,24 +40,6 @@
  (target repro_link_flags.sexp)
  (enabled_if
   (<> %{system} macosx))
- (action
-  (with-stdout-to
-   %{target}
-   (echo "()"))))
-
-(rule
- (target c_werror.sexp)
- (enabled_if
-  (= %{profile} dev))
- (action
-  (with-stdout-to
-   %{target}
-   (echo "(-Werror)"))))
-
-(rule
- (target c_werror.sexp)
- (enabled_if
-  (<> %{profile} dev))
  (action
   (with-stdout-to
    %{target}

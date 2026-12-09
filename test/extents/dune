@@ -1,7 +1,0 @@
-(copy_files#
- (files ../../lib/mem/extents.{ml,mli}))
-
-(test
- (name test)
- (package eio-fs)
- (libraries alcotest))

@@ -1,4 +1,4 @@
-module R = Eio_fs.Sync.Rename
+module R = Eio_fs_sync.Rename
 
 exception Refused
 
@@ -22,12 +22,7 @@ let test_unregistered_directory_is_refused () =
   | exception Invalid_argument message ->
       Alcotest.(check string)
         "missing operation named"
-        (Fmt.str
-           "Eio_fs.Sync.Rename.exclusive: source is %a, in a directory with no \
-            exclusive rename, pass a backend such as \
-            Eio_fs_unix.exclusive_rename"
-           Eio.Path.pp
-           Eio.Path.(fs / "source"))
+        "Eio_fs_sync.Rename: directory has no exclusive rename operation"
         message
 
 let test_fallback_receives_paths_and_propagates_refusal () =
@@ -43,7 +38,7 @@ let test_fallback_receives_paths_and_propagates_refusal () =
 
 let test_registered_operation_precedes_fallback () =
   Eio_mock.Backend.run @@ fun () ->
-  Eio_fs_mem.run @@ fun env ->
+  Eio_fs.run @@ fun env ->
   let source = Eio.Path.(env#fs / "source") in
   let target = Eio.Path.(env#fs / "target") in
   Eio.Path.save ~create:(`Exclusive 0o600) source "payload";

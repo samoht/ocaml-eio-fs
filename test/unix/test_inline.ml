@@ -1,4 +1,4 @@
-(* Each call through [Eio_fs_unix.inline_fs env] against the same call
+(* Each call through [Eio_fs_unix.Inline.fs env] against the same call
    through [Eio.Stdenv.fs env]: the same answer, or the same error as eio-fs
    promises one, which says the operation that failed, on which path, and
    why. *)
@@ -9,8 +9,8 @@ let err fmt = Fmt.kstr (fun s -> Error s) fmt
    context Eio.Path adds, the kind of error and its errno. The system call a
    backend names and its argument are not part of the promise: eio_linux
    names statx and openat2, with an empty argument, where eio_posix and
-   inline_fs name fstatat, openat and opendir, with the path. A comparison
-   of the printed exception would catch inline_fs reporting another errno
+   Inline.fs name fstatat, openat and opendir, with the path. A comparison
+   of the printed exception would catch Inline.fs reporting another errno
    or another operation, and not a backend's choice of call. *)
 let promised = function
   | Eio.Io (err, context) ->
@@ -43,8 +43,7 @@ let unit_r = Alcotest.(result unit string)
 let with_tree fn =
   Eio_main.run @@ fun env ->
   let base = Filename.temp_dir "eio-fs-inline" "" in
-  let fs = Eio.Stdenv.fs env in
-  let inline = Eio_fs_unix.inline_fs fs in
+  let fs = Eio.Stdenv.fs env and inline = Eio_fs_unix.Inline.fs env in
   Fun.protect
     ~finally:(fun () -> Eio.Path.rmtree ~missing_ok:true Eio.Path.(fs / base))
     (fun () ->
@@ -208,9 +207,8 @@ let test_no_hop () =
          (fun () -> ran := true))
   in
   Alcotest.(check bool) "the root hands off (control)" true (hops fs);
-  Alcotest.(check bool) "inline_fs does not" false (hops inline)
+  Alcotest.(check bool) "Inline.fs does not" false (hops inline)
 
-(* A link read at each name: the same target, or the same error. *)
 let test_read_link () =
   with_tree @@ fun ~fs ~inline path ->
   List.iter
@@ -220,10 +218,10 @@ let test_read_link () =
         (Fmt.str "read_link %s" name)
         (outcome (read fs))
         (outcome (read inline)))
-    (names @ [ "link/" ])
+    names
 
-(* A link read alone runs before the other fiber only when it stays on the
-   calling thread. *)
+(* A single link read runs before the sibling only when it stays on its
+   caller. The ordinary root is the positive control for the handoff. *)
 let test_read_link_no_hop () =
   with_tree @@ fun ~fs ~inline path ->
   let hops root =
@@ -232,13 +230,14 @@ let test_read_link_no_hop () =
       (Eio.Fiber.pair
          (fun () ->
            Alcotest.(check string)
-             "the link's target" "file"
+             "the link's exact target" "file"
              (Eio.Path.read_link Eio.Path.(root / path "link"));
            !ran)
          (fun () -> ran := true))
   in
-  Alcotest.(check bool) "the root hands off (control)" true (hops fs);
-  Alcotest.(check bool) "inline_fs does not" false (hops inline)
+  Alcotest.(check bool) "ordinary link read yields (control)" true (hops fs);
+  Alcotest.(check bool)
+    "inline link read stays on its caller" false (hops inline)
 
 let suite =
   ( "inline",
@@ -250,6 +249,6 @@ let suite =
       Alcotest.test_case "the root's other calls" `Quick test_rest;
       Alcotest.test_case "no system-thread hop" `Quick test_no_hop;
       Alcotest.test_case "read_link" `Quick test_read_link;
-      Alcotest.test_case "read_link with no system-thread hop" `Quick
+      Alcotest.test_case "read_link without a handoff" `Quick
         test_read_link_no_hop;
     ] )

@@ -1,8 +1,5 @@
 (test
  (name test)
- (package eio-fs)
- (build_if
-  (= %{os_type} Unix))
  (libraries
   eio
   eio.mock
@@ -10,11 +7,9 @@
   eio.unix
   eio_main
   fmt
-  eio-fs
-  eio-fs.mem
-  eio-fs.chaos
+  eio_fs
+  eio-fs.sync
   eio-fs.unix
-  eio_fs_internal
   cstruct
   optint
   mtime
@@ -24,7 +19,10 @@
 
 (rule
  (aliases runtest guarded-link)
- (enabled_if
-  (= %{os_type} Unix))
  (action
   (run %{exe:test.exe} test "^link$")))
+
+(rule
+ (alias inline)
+ (action
+  (run %{exe:test.exe} test "^inline$" --color=never --compact)))

@@ -34,34 +34,6 @@ jobs:
       - run: opam exec -- dune build
       - run: opam exec -- dune test
 
-  # The POSIX-only libraries, and the tests that link them, are not built on
-  # Windows: dune leaves them out.
-  windows:
-    name: Windows
-    runs-on: windows-latest
-    timeout-minutes: 90
-    env:
-      ALCOTEST_SHOW_ERRORS: 'true'
-    steps:
-      # The provenance pins its inputs by MD5: check them out as committed.
-      - run: git config --global core.autocrlf false
-
-      - uses: actions/checkout@v4
-
-      - uses: ocaml/setup-ocaml@v3
-        with:
-          ocaml-compiler: '5.4'
-
-      # Strawberry Perl's pkg-config comes first in the runner's PATH and
-      # answers for a zlib that bytesrw then cannot build against.
-      - run: Remove-Item C:\Strawberry\perl\bin\pkg-config*
-
-      - run: opam install . --deps-only --with-test
-      # Quoted: PowerShell reads a bare @install as an empty splat.
-      - run: opam exec -- dune build '@install' '@runtest'
-      # mdx ran the README's examples: it wrote what they answer.
-      - run: if (-not (Test-Path _build/default/.mdx/README.md.corrected)) { exit 1 }
-
   release:
     name: Release build
     runs-on: ubuntu-latest

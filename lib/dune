@@ -1,12 +1,19 @@
 (library
  (name eio_fs)
  (public_name eio-fs)
+ (private_modules
+  low_level
+  low_level_open_flags
+  low_level_error
+  crash_image
+  chaos_core)
  (libraries
   hermetic
   eio
-  eio_fs_path
-  eio_fs_sync
-  eio_fs_internal
+  eio.utils
+  eio-fs.path
+  eio-fs.sync
   fmt
   cstruct
-  optint))
+  optint
+  console))
