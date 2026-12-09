@@ -11,6 +11,7 @@
 ### Changed
 
 - `Eio_fs_unix.Lease.with_shared` opens an existing rendezvous read-only, a shared lease over a wrapped file is taken on the file beneath, and lookers at one held lease share one kernel request (`Lease.kernel_requests`) (#32)
+- A file `Eio_fs_unix.Inline.fs` opens to read reads on the calling thread, straight into the caller's buffer (#33)
 
 ### Fixed
 
