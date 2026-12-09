@@ -95,6 +95,34 @@ module Nofollow = struct
         match refused ~opened:true s with
         | Some why -> Error why
         | None -> Ok (f file s))
+
+  let read_at file ~offset n =
+    if offset < 0 then invalid_arg "Eio_fs.Nofollow.read_at: negative offset";
+    let buf = Cstruct.create (max 0 n) in
+    let rec fill off =
+      if off >= Cstruct.length buf then off
+      else
+        match
+          Eio.File.pread file
+            ~file_offset:(Optint.Int63.of_int (offset + off))
+            [ Cstruct.shift buf off ]
+        with
+        | k -> fill (off + k)
+        | exception End_of_file -> off
+    in
+    Cstruct.to_string ~len:(fill 0) buf
+
+  let read ~max_bytes path =
+    let read file stat =
+      run ~max_bytes
+        ~validate:(fun _ -> Ok ())
+        ~stat
+        ~read:(Eio.Flow.single_read file)
+    in
+    match with_regular path read with
+    | exception Eio.Io (Eio.Fs.E (Eio.Fs.Not_found _), _) -> Ok None
+    | Error why -> Error (`Invalid why)
+    | Ok r -> Result.map (fun data -> Some (Cstruct.to_string data)) r
 end
 
 module Path = struct
@@ -184,23 +212,116 @@ module Path = struct
     in
     loop [ path ]
 
+  let stats ?max_fibers path =
+    let found = ref [] in
+    iter ?max_fibers (fun p s -> found := (snd p, s) :: !found) path;
+    !found
+
+  let head path n =
+    Eio.Path.with_open_in path @@ fun f ->
+    let buf = Cstruct.create (max 0 n) in
+    let rec fill off =
+      if off >= Cstruct.length buf then off
+      else
+        match Eio.Flow.single_read f (Cstruct.shift buf off) with
+        | k -> fill (off + k)
+        | exception End_of_file -> off
+    in
+    Cstruct.to_string ~len:(fill 0) buf
+
   let entries dir =
     match Eio.Path.read_dir dir with
     | names -> names
     | exception Eio.Io (Eio.Fs.E (Not_found _), _) -> []
 
+  let stat_opt ~follow path =
+    match Eio.Path.stat ~follow path with
+    | stat -> Some stat
+    | exception Eio.Io (Eio.Fs.E (Not_found _), _) -> None
+
   (* A failed rmdir(2) is read again rather than by its errno, which POSIX
      lets be EEXIST or ENOTEMPTY for a directory that holds anything. *)
-  let rec remove_empty = function
-    | [] -> Ok ()
-    | d :: rest -> (
-        match Eio.Path.rmdir d with
-        | () -> remove_empty rest
-        | exception (Eio.Io _ as e) -> (
-            match Eio.Path.read_dir d with
-            | _ :: _ -> Ok ()
-            | exception Eio.Io (Eio.Fs.E (Not_found _), _) -> Ok ()
-            | [] | (exception Eio.Io _) -> Error (d, e)))
+  let rec remove_empty ~levels d =
+    if levels <= 0 then Ok ()
+    else
+      match Eio.Path.rmdir d with
+      | () -> (
+          match Eio.Path.split d with
+          | Some (parent, _) -> remove_empty ~levels:(levels - 1) parent
+          | None -> Ok ())
+      | exception (Eio.Io _ as e) -> (
+          match Eio.Path.read_dir d with
+          | _ :: _ -> Ok ()
+          | exception Eio.Io (Eio.Fs.E (Not_found _), _) -> Ok ()
+          | [] | (exception Eio.Io _) -> Error (d, e))
+
+  let segment name =
+    name <> "" && name <> "." && name <> ".." && not (String.contains name '/')
+
+  let save_each ~create dir files =
+    List.iter
+      (fun (name, _) ->
+        if not (segment name) then
+          Fmt.invalid_arg "Eio_fs.Path.save_each: %S is no file name" name)
+      files;
+    List.iter
+      (fun (name, text) -> Eio.Path.save ~create Eio.Path.(dir / name) text)
+      files
+
+  (* Each of [files] under [dir], a path relative to it, refused by [fn]'s name
+     before any is reached when one is not. *)
+  let relative_each ~fn dir files =
+    let segs file = String.split_on_char '/' file in
+    List.iter
+      (fun file ->
+        if not (List.for_all segment (segs file)) then
+          Fmt.invalid_arg "Eio_fs.Path.%s: %S is no relative path" fn file)
+      files;
+    List.map
+      (fun file -> (file, List.fold_left Eio.Path.( / ) dir (segs file)))
+      files
+
+  let load_each dir files =
+    List.filter_map
+      (fun (file, path) ->
+        match Eio.Path.load path with
+        | text -> Some (file, text)
+        | exception Eio.Io (Eio.Fs.E (Not_found _), _) -> None)
+      (relative_each ~fn:"load_each" dir files)
+
+  let unlink_each dir files =
+    List.iter
+      (fun (_, path) ->
+        match Eio.Path.unlink path with
+        | () | (exception Eio.Io (Eio.Fs.E (Not_found _), _)) -> ())
+      (relative_each ~fn:"unlink_each" dir files)
+
+  let stats_of ~follow dir names =
+    List.iter
+      (fun name ->
+        if not (segment name) then
+          Fmt.invalid_arg "Eio_fs.Path.stats_of: %S is no entry name" name)
+      names;
+    List.filter_map
+      (fun name ->
+        Option.map
+          (fun stat -> (name, stat))
+          (stat_opt ~follow Eio.Path.(dir / name)))
+      names
+
+  let entry_kinds dir =
+    match Eio.Path.read_dir_entries dir with
+    | exception Eio.Io (Eio.Fs.E (Not_found _), _) -> []
+    | entries ->
+        List.filter_map
+          (fun (kind, name) ->
+            match kind with
+            | `Unknown ->
+                Option.map
+                  (fun (s : Eio.File.Stat.t) -> (name, s.kind))
+                  (stat_opt ~follow:false Eio.Path.(dir / name))
+            | kind -> Some (name, kind))
+          entries
 
   let usage ?max_fibers path =
     let total = ref empty in
@@ -215,6 +336,8 @@ module Path = struct
     match Eio.Path.native path with
     | Some native -> native
     | None -> Fmt.str "%a" Eio.Path.pp path
+
+  let pp_name ppf path = Fmt.string ppf (name path)
 
   let rec links dir rel =
     let at = Eio.Path.(dir / rel) in
