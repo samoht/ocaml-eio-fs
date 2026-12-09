@@ -8,6 +8,7 @@
 
 - `Eio_fs_unix.Batch`, with `lstats` swept in overlapping hops, `remove` and `with_directory` (#31)
 - `Eio_fs_unix.link`, a hard link between two directory capabilities (#34)
+- `Eio_fs_sync.publish` takes a seed that creates its temporary, such as a clone, and a bounded copy no longer allocates 128 KiB per value (#35)
 
 ### Changed
 
