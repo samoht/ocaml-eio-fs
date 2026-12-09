@@ -214,6 +214,43 @@ let test_one_hop () =
     "every file written" n
     (Array.length (Sys.readdir (Filename.concat base "inside/d")))
 
+(* A sweep answers as one run of the same lstats, in order, a missing path
+   and a refused one among them, in a hop per run of 500 paths, four at most:
+   2,100 paths are four hops, 600 two, 10 one. *)
+let test_lstats () =
+  with_tree @@ fun base batch ->
+  Unix.mkdir (Filename.concat base "inside/d") 0o755;
+  for i = 0 to 2099 do
+    Out_channel.with_open_bin
+      (Filename.concat base (Fmt.str "inside/d/f%04d" i))
+      ignore
+  done;
+  let paths n =
+    List.init n (fun i ->
+        if i = 7 then "d/missing"
+        else if i = 9 then "../outside"
+        else Fmt.str "d/f%04d" i)
+  in
+  let answer = function
+    | Ok (Batch.Stat st) -> Fmt.str "%Ld" st.ino
+    | Ok Batch.Done -> "done"
+    | Error e -> Fmt.str "%a" Batch.pp_error e
+  in
+  List.iter
+    (fun (n, hops) ->
+      let ps = paths n in
+      let one = Batch.run batch (List.map (fun p -> Batch.Lstat p) ps) in
+      let before = Batch.hops () in
+      let swept = Batch.lstats batch ps in
+      Alcotest.(check int)
+        (Fmt.str "%d paths: hops" n)
+        hops
+        (Batch.hops () - before);
+      Alcotest.(check (list string))
+        (Fmt.str "%d paths: as one run" n)
+        (List.map answer one) (List.map answer swept))
+    [ (2100, 4); (600, 2); (10, 1) ]
+
 (* [Batch.with_parent] lends the final leaf below held parents, on the
    native and the in-memory backend. *)
 
@@ -437,6 +474,7 @@ let suite =
       Alcotest.test_case "per-op errors" `Quick test_per_op_errors;
       Alcotest.test_case "link" `Quick test_link;
       Alcotest.test_case "one hop per batch" `Quick test_one_hop;
+      Alcotest.test_case "a sweep's hops" `Quick test_lstats;
     ]
     @ List.concat
         [
