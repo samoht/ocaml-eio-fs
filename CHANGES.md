@@ -17,6 +17,7 @@
 - `Eio_fs_unix.unix_error` and `error_message`, the system call and reason of a failure (#42)
 - `Eio_fs_unix.remove_tree ~keep_root` and `remove_tree_exn`, which raises a refused removal (#43)
 - `Eio_fs.Chaos.Crash.After_nth_dir_op`, a cut after the nth matching directory operation (#44)
+- `Eio_fs_unix.Presence`, a process's presence in a file, and `Eio_fs_unix.held_dir` (#45)
 
 ### Changed
 

@@ -24,6 +24,60 @@ let range_holder fd ~at ~len =
   | 0 -> Some None
   | pid -> Some (Some pid)
 
+module Presence = struct
+  type entry = { fd : Unix.file_descr; mutable holds : int }
+
+  (* One descriptor a file for the process's life, by native name: closing
+     any descriptor on the file would drop the process's locks on it. *)
+  let entries : (string, entry) Hashtbl.t = Hashtbl.create 1
+  let lock = Mutex.create ()
+
+  let opened name =
+    let open_ flags = Unix.openfile name (Unix.O_CLOEXEC :: flags) 0o644 in
+    try open_ [ Unix.O_RDWR; Unix.O_CREAT ]
+    with Unix.Unix_error ((Unix.EACCES | Unix.EROFS | Unix.EPERM), _, _) ->
+      open_ [ Unix.O_RDONLY ]
+
+  let entry file =
+    let name = Eio.Path.native_exn file in
+    match Hashtbl.find_opt entries name with
+    | Some e -> Some e
+    | None -> (
+        match opened name with
+        | fd ->
+            let e = { fd; holds = 0 } in
+            Hashtbl.replace entries name e;
+            Some e
+        | exception Unix.Unix_error _ -> None)
+
+  let set e kind =
+    try lock_range e.fd kind ~at:(Unix.getpid ()) ~len:1
+    with Unix.Unix_error _ -> ()
+
+  let hold ~sw file =
+    Mutex.protect lock (fun () ->
+        match entry file with
+        | None -> ()
+        | Some e ->
+            if e.holds = 0 then set e `Read;
+            e.holds <- e.holds + 1;
+            Eio.Switch.on_release sw (fun () ->
+                Mutex.protect lock (fun () ->
+                    e.holds <- e.holds - 1;
+                    if e.holds = 0 then set e `Unlock)))
+
+  let held file pid =
+    Mutex.protect lock (fun () ->
+        match entry file with
+        | None -> false
+        | Some e when pid = Unix.getpid () -> e.holds > 0
+        | Some e -> (
+            match range_holder e.fd ~at:pid ~len:1 with
+            | Some _ -> true
+            | None -> false
+            | exception Unix.Unix_error _ -> false))
+end
+
 external pread_native : Unix.file_descr -> int -> bytes -> int -> int -> int
   = "caml_eio_fs_pread"
 
@@ -274,6 +328,8 @@ let extents fd ~offset ~length ~max =
    is refused rather than fsynced instead of the caller's directory -- and
    pushed through to stable storage off the calling fiber's thread. A handle
    with no descriptor takes the portable barrier. *)
+let held_dir ~sw dir = At.held_dir ~sw ~who:"Eio_fs_unix.held_dir" dir
+
 let sync_dir ((res, path) as p : _ Eio.Path.t) =
   match Eio_fs_sync.dir_barrier res with
   | Some barrier -> barrier ~path
