@@ -82,6 +82,42 @@ val clone_tree : _ Eio.Path.t -> _ Eio.Path.t -> bool
       as [clonefile]: [dst] exists, [src] does not, permission is denied.
     @raise Invalid_argument if a path has no native Unix representation. *)
 
+val clone_files : (_ Eio.Path.t * _ Eio.Path.t) list -> unit
+(** [clone_files pairs] puts the bytes of each file [src] of [pairs] at its
+    [dst] with no copy: a copy-on-write clone where the volume shares blocks
+    ({!clone_tree}), else a hard link to [src], which [dst] must then never be
+    written through. The directories above the [dst]s are made first, each once;
+    a [dst] already there is replaced by a rename, never half there. It is one
+    call on a system thread for all of [pairs]: a hand-off each costs more than
+    a clone. Nothing is synced.
+
+    @raise Unix.Unix_error
+      at the first that fails: a [src] missing, permission denied, two volumes.
+    @raise Invalid_argument if a path has no native Unix representation. *)
+
+val publish_files : (_ Eio.Path.t * _ Eio.Path.t) list -> unit
+(** [publish_files moves] makes each written file [tmp] of [moves] durable and
+    moves it to its [dst], durably, together: every [tmp] synced and then the
+    device's cache flushed once ({!full_fsync}), each renamed onto its [dst]
+    (one there already replaced), the directories above the [dst]s made where
+    missing, then each of them and the one holding its name synced and the cache
+    flushed once more. So a [dst] never names bytes a crash could lose, and the
+    device is flushed twice whatever [moves] holds, where a {!full_fsync} of
+    each file and directory flushed it for each. It is one call on a system
+    thread.
+
+    @raise Unix.Unix_error at the first that fails: a [tmp] missing.
+    @raise Invalid_argument if a path has no native Unix representation. *)
+
+val remove_files : _ Eio.Path.t list -> unit
+(** [remove_files paths] unlinks each file of [paths], one missing skipped, then
+    syncs each directory that held one and flushes the device once
+    ({!full_fsync}), in one call on a system thread: a hand-off per file made a
+    removal of a million wait on the scheduler for each.
+
+    @raise Unix.Unix_error at the first that cannot be removed.
+    @raise Invalid_argument if a path has no native Unix representation. *)
+
 val clone_trees : _ Eio.Path.t -> _ Eio.Path.t -> string list -> bool
 (** [clone_trees src dst names] clones each [src/name] to [dst/name] with
     {!clone_tree}, the directories above each made first, all or none: on the
