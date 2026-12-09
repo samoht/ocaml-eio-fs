@@ -28,6 +28,37 @@ let test_registered_backend () =
     "temporary cleaned" true
     (Eio.Path.kind ~follow:false (env#fs / "cfg.tmp") = `Not_found)
 
+(* A value is written whole by either copy: from a source that lends its
+   buffers, and from one read into a buffer sized to the limit, at the
+   limit, below it, over 128 KiB; and a value one byte over the limit is
+   refused. *)
+let test_copy_sizes () =
+  Eio_mock.Backend.run @@ fun () ->
+  Eio_fs.run @@ fun env ->
+  let put ~limit name src =
+    Eio_fs_sync.publish ~config:(config limit) (env#fs / name) (fun f ->
+        Eio.Flow.copy src f);
+    Eio.Path.load (env#fs / name)
+  in
+  let big = String.init 300_000 (fun i -> Char.chr (i land 255)) in
+  Alcotest.(check string)
+    "lent buffers" big
+    (put ~limit:300_000L "lent"
+       (Eio.Flow.cstruct_source [ Cstruct.of_string big ]));
+  Alcotest.(check string)
+    "read, over 128 KiB" big
+    (put ~limit:300_000L "big" (Eio.Flow.string_source big));
+  Alcotest.(check string)
+    "read, at the limit" "small"
+    (put ~limit:5L "at" (Eio.Flow.string_source "small"));
+  Alcotest.(check string)
+    "read, below the limit" "small"
+    (put ~limit:4096L "below" (Eio.Flow.string_source "small"));
+  match put ~limit:4L "over" (Eio.Flow.string_source "small") with
+  | _ -> Alcotest.fail "a value over the limit written"
+  | exception Eio_fs_sync.Limit_exceeded { max_bytes; _ } ->
+      Alcotest.(check int64) "the limit" 4L max_bytes
+
 (* A plain POSIX directory needs no registration and no wrapper: the barrier
    opens the directory read-only and fsyncs its handle. This pins the backend
    behavior the route rests on (a directory opens, its handle syncs), so an
@@ -240,6 +271,139 @@ let test_publish_durability_flag () =
   Alcotest.(check bool)
     "non-durable publish lost" true
     (Eio.Path.kind ~follow:false Eio.Path.(post / "fast") = `Not_found)
+
+(* ---- a seeded temporary ----
+
+   A file whose head is another file's bytes is published with that head
+   cloned, not written: the seed creates the temporary, as clonefile(2)
+   creates its destination, and the producer streams after it. The in-memory
+   backend cannot clone, so the seed here copies; what these cases pin is the
+   protocol around it. *)
+let copy_seed ~from tmp =
+  Eio.Path.save ~create:(`Exclusive 0o600) tmp (Eio.Path.load from);
+  true
+
+let test_seeded_publish_appends_to_its_seed () =
+  Eio_mock.Backend.run @@ fun () ->
+  Eio_fs.run @@ fun env ->
+  let head = env#fs / "head" and live = env#fs / "live" in
+  Eio.Path.save ~create:(`Or_truncate 0o644) head "head";
+  (* The ceiling bounds the producer's bytes, not the seed's. *)
+  Eio_fs_sync.publish ~config:(config 4L) ~seed:(copy_seed ~from:head) live
+    (Eio.Flow.copy_string "tail");
+  Alcotest.(check string)
+    "the seed, then the producer's bytes" "headtail" (Eio.Path.load live);
+  if not (Eio_fs_sync.is_modeless (fst env#fs)) then
+    Alcotest.(check int)
+      "the published mode is the config's, not the seed's" 0o644
+      ((Eio.Path.stat ~follow:false live).perm land 0o7777);
+  Alcotest.(check (list string))
+    "no temporary left" [ "head"; "live" ]
+    (List.sort String.compare (Eio.Path.read_dir env#fs));
+  Eio_fs_sync.publish ~config:(config 3L)
+    ~seed:(fun _ -> false)
+    live
+    (Eio.Flow.copy_string "new");
+  Alcotest.(check string)
+    "a seed that declines is a plain publish" "new" (Eio.Path.load live)
+
+let test_seeded_publish_failure_removes_its_seed () =
+  Eio_mock.Backend.run @@ fun () ->
+  Eio_fs.run @@ fun env ->
+  let head = env#fs / "head" and live = env#fs / "live" in
+  Eio.Path.save ~create:(`Or_truncate 0o644) head "head";
+  Eio.Path.save ~create:(`Or_truncate 0o644) live "old";
+  (match
+     Eio_fs_sync.publish ~config:(config 4L) ~seed:(copy_seed ~from:head) live
+       (fun _ -> failwith "producer")
+   with
+  | () -> Alcotest.fail "a failed producer published"
+  | exception Failure _ -> ());
+  Alcotest.(check string) "old target preserved" "old" (Eio.Path.load live);
+  Alcotest.(check (list string))
+    "the seeded temporary removed" [ "head"; "live" ]
+    (List.sort String.compare (Eio.Path.read_dir env#fs))
+
+(* Another writer holding the drawn name makes the seed's exclusive create
+   refuse; publish draws a fresh name, as for its own exclusive open, and
+   leaves the other writer's file alone. *)
+let test_seed_on_a_taken_name_draws_again () =
+  Eio_mock.Backend.run @@ fun () ->
+  Eio_fs.run @@ fun env ->
+  let head = env#fs / "head" and live = env#fs / "live" in
+  Eio.Path.save ~create:(`Or_truncate 0o644) head "head";
+  let taken = ref None in
+  let seed tmp =
+    if Option.is_none !taken then begin
+      Eio.Path.save ~create:(`Exclusive 0o644) tmp "foreign";
+      taken := Some tmp
+    end;
+    copy_seed ~from:head tmp
+  in
+  Eio_fs_sync.publish ~config:(config 4L) ~seed live
+    (Eio.Flow.copy_string "tail");
+  Alcotest.(check string) "published" "headtail" (Eio.Path.load live);
+  match !taken with
+  | None -> Alcotest.fail "the seed was never called"
+  | Some tmp ->
+      Alcotest.(check string)
+        "the other writer's file kept" "foreign" (Eio.Path.load tmp)
+
+(* The power is cut at the target directory's barrier, after the rename: a
+   seeded publish then reads back the previous file, and one that returned
+   reads back the seed and the producer's bytes, the seed's included, though
+   the seed wrote them through a handle of its own. *)
+let with_power_cut f =
+  Eio_mock.Backend.run @@ fun () ->
+  Eio_fs.run @@ fun env ->
+  let module Crash = Eio_fs.Chaos.Crash in
+  let ctl = Crash.v ~policy:Crash.Drop_unsynced () in
+  let armed = ref false in
+  let cut (op : Eio_fs.Chaos.Op.t) =
+    if !armed && op.kind = `Sync && String.equal op.path "out" then begin
+      armed := false;
+      Crash.crash ctl
+    end
+  in
+  let fs =
+    Eio_fs.Chaos.wrap
+      (Eio_fs.Chaos.Schedule.observing cut Eio_fs.Chaos.Schedule.empty)
+      (Crash.wrap ctl env#fs)
+  in
+  Eio.Path.mkdir ~perm:0o755 (fs / "out");
+  Eio_fs_sync.save (fs / "out" / "live") "previous";
+  Eio_fs_sync.save (fs / "head") "head";
+  Crash.sync_metadata ctl;
+  let publish () =
+    Eio_fs_sync.publish ~config:(config 4L)
+      ~seed:(copy_seed ~from:(fs / "head"))
+      (fs / "out" / "live")
+      (Eio.Flow.copy_string "tail")
+  in
+  f
+    ~arm:(fun () -> armed := true)
+    ~publish
+    ~crashed:(fun () -> Crash.is_crashed ctl)
+  @@ fun () ->
+  if not (Crash.is_crashed ctl) then Crash.crash ctl;
+  Eio.Path.load Eio.Path.(Crash.post_crash ctl / "out/live")
+
+let test_seeded_publish_cut_at_the_barrier () =
+  with_power_cut @@ fun ~arm ~publish ~crashed after_cut ->
+  arm ();
+  (match publish () with
+  | () -> Alcotest.fail "the publish returned past a cut barrier"
+  | exception Eio.Io _ -> ());
+  Alcotest.(check bool) "the power was cut at the barrier" true (crashed ());
+  Alcotest.(check string)
+    "the target holds the previous file whole" "previous" (after_cut ())
+
+let test_returned_seeded_publish_survives_a_cut () =
+  with_power_cut @@ fun ~arm:_ ~publish ~crashed:_ after_cut ->
+  publish ();
+  Alcotest.(check string)
+    "the target holds the seed and the producer's bytes" "headtail"
+    (after_cut ())
 
 (* ---- the file-data barrier dispatches like the directory one ----
 
@@ -494,7 +658,6 @@ let test_sparse_cost size =
       Eio_fs.Chaos.Schedule.empty
   in
   let observed = Eio_fs.Chaos.wrap schedule dir in
-  Fun.protect ~finally:(fun () -> Eio.Flow.close (fst observed)) @@ fun () ->
   Eio_fs_sync.publish_sparse
     ~config:(config (Int64.of_int size))
     ~rename:Eio_fs_unix.exclusive_rename ~mode:`Exclusive
@@ -717,6 +880,7 @@ let suite =
       Alcotest.test_case "exclusive publication survives crash" `Quick
         test_exclusive_publication_survives_crash;
       Alcotest.test_case "registered backend" `Quick test_registered_backend;
+      Alcotest.test_case "copy sizes" `Quick test_copy_sizes;
       Alcotest.test_case "save a string" `Quick test_save;
       Alcotest.test_case "append lines" `Quick test_append_creates;
       Alcotest.test_case "append ends a torn line" `Quick
@@ -750,6 +914,16 @@ let suite =
         test_publish_enforces_byte_limit;
       Alcotest.test_case "publish durability flag" `Quick
         test_publish_durability_flag;
+      Alcotest.test_case "seeded publish appends to its seed" `Quick
+        test_seeded_publish_appends_to_its_seed;
+      Alcotest.test_case "seeded publish failure removes its seed" `Quick
+        test_seeded_publish_failure_removes_its_seed;
+      Alcotest.test_case "seed on a taken name draws again" `Quick
+        test_seed_on_a_taken_name_draws_again;
+      Alcotest.test_case "seeded publish cut at the barrier" `Quick
+        test_seeded_publish_cut_at_the_barrier;
+      Alcotest.test_case "returned seeded publish survives a cut" `Quick
+        test_returned_seeded_publish_survives_a_cut;
       Alcotest.test_case "file barrier answers through the registration" `Quick
         test_sync_file_answers_through_the_registration;
       Alcotest.test_case "file barrier without a registration syncs the file"
