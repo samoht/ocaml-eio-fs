@@ -930,6 +930,9 @@ type cdir = {
 type (_, _, _) Eio.Resource.pi +=
   | Crash_dir : ('t, 't -> cdir, [> `Crash_dir ]) Eio.Resource.pi
 
+let base_dir (Eio.Resource.T (t, ops)) =
+  Option.map (fun get -> (get t).dbase) (Eio.Resource.get_opt ops Crash_dir)
+
 let crash_dir_hook :
     (t ->
     root:boxed ->

@@ -164,6 +164,14 @@ CAMLprim value caml_eio_fs_flock_wait_start(value fd_v, value notify_v,
   return caml_copy_nativeint((intnat)w);
 }
 
+/* Whether the wait's thread has answered: its byte is written or about to
+   be, and a request made from here on is no longer covered by it. */
+CAMLprim value caml_eio_fs_flock_wait_answered(value wait_v)
+{
+  struct flock_wait *w = (struct flock_wait *)Nativeint_val(wait_v);
+  return Val_bool(atomic_load(&w->answered));
+}
+
 #if defined(__APPLE__)
 /* Interrupts the thread's request, again each millisecond until it answers:
    an abort sent in the instant before the thread enters the kernel's wait is

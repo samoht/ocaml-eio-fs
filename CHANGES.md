@@ -8,6 +8,10 @@
 
 - `Eio_fs_unix.Batch`, with `lstats` swept in overlapping hops, `remove` and `with_directory` (#31)
 
+### Changed
+
+- `Eio_fs_unix.Lease.with_shared` opens an existing rendezvous read-only, a shared lease over a wrapped file is taken on the file beneath, and lookers at one held lease share one kernel request (`Lease.kernel_requests`) (#32)
+
 ### Fixed
 
 - `Eio_fs_unix.extents` steps past bytes with no device address, such as an XFS hole reported as data or a delayed extent, rather than ending its answer there (#30)
