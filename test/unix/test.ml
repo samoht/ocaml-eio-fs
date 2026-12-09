@@ -26,8 +26,8 @@ let hold_lease () =
 
 let until_release_arg = "--hold-until-release"
 
-(* Holds [path] by [kind], [record] for the POSIX record lock and [lease] for
-   the BSD [flock], says ['R'] on standard output, and lets go once ['X']
+(* Holds [path] by [kind], [record] for the POSIX record lock, [shared-record]
+   for its read lock and [lease] for the BSD [flock], says ['R'] on standard output, and lets go once ['X']
    arrives on standard input: exit 0. A holder that hears nothing for five
    seconds lets go by exiting 3, so a case whose wait answered only at that
    release reads it from the exit. *)
@@ -50,6 +50,12 @@ let hold_until_release kind path =
     | "record" ->
         let fd = Unix.openfile path [ Unix.O_CREAT; Unix.O_RDWR ] 0o600 in
         Unix.lockf fd Unix.F_LOCK 0;
+        let code = await_release () in
+        Unix.close fd;
+        code
+    | "shared-record" ->
+        let fd = Unix.openfile path [ Unix.O_CREAT; Unix.O_RDWR ] 0o600 in
+        Unix.lockf fd Unix.F_RLOCK 0;
         let code = await_release () in
         Unix.close fd;
         code
@@ -109,11 +115,17 @@ let try_lock_arg = "--try-eio-fs-lock"
 
 (* Exit 0 when the record lock over [path] is granted to this process, 3 when
    another process holds it. *)
-let try_lock path =
+let try_lock ?(command = Unix.F_TLOCK) path =
   let fd = Unix.openfile path [ Unix.O_RDWR ] 0o600 in
-  match Unix.lockf fd Unix.F_TLOCK 0 with
+  match Unix.lockf fd command 0 with
   | () -> exit 0
   | exception Unix.Unix_error ((Unix.EAGAIN | Unix.EACCES), _, _) -> exit 3
+
+let try_read_lock_arg = "--try-eio-fs-read-lock"
+
+(* Exit 0 when the record read lock over [path] is granted to this process, 3
+   when another process holds a write lock. *)
+let try_read_lock path = try_lock ~command:Unix.F_TRLOCK path
 
 let try_with_lock path =
   let code =
@@ -136,6 +148,8 @@ let () =
       hold_until_release kind path
   | [ _; arg ] when String.equal arg hold_lease_arg -> hold_lease ()
   | [ _; arg; path ] when String.equal arg try_lock_arg -> try_lock path
+  | [ _; arg; path ] when String.equal arg try_read_lock_arg ->
+      try_read_lock path
   | [ _; arg; path ] when String.equal arg exit_holding_arg -> exit_holding path
   | [ _; arg; path ] when String.equal arg taker_arg -> taker path
   | [ _; arg; gate; path ] when String.equal arg gated_taker_arg ->
@@ -159,4 +173,5 @@ let () =
           Test_inline.suite;
           Test_volume.suite;
           Test_extents.suite;
+          Test_lock_mode.suite;
         ]

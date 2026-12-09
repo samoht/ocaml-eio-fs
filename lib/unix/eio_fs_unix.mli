@@ -4,10 +4,10 @@
     The portable machinery lives in {!Eio_fs_sync}; this facade is for programs
     that link unix anyway and want the strongest barrier the platform offers: on
     Darwin {!full_fsync} reaches the platter where the portable route's fsync
-    stops at the drive's cache. {!with_lock} takes an exclusive advisory lock
-    over a rendezvous file, and {!statvfs}, {!seek_data}, {!seek_hole} and
-    {!extents} answer the questions about capacity and sparseness that [Unix]
-    cannot. *)
+    stops at the drive's cache. {!with_lock} takes a shared or exclusive
+    advisory lock over a rendezvous file, and {!statvfs}, {!seek_data},
+    {!seek_hole} and {!extents} answer the questions about capacity and
+    sparseness that [Unix] cannot. *)
 
 val full_fsync : Unix.file_descr -> unit
 (** [full_fsync fd] pushes [fd]'s data through to stable storage. On Darwin it
@@ -373,6 +373,7 @@ type Eio.Exn.Backend.t +=
             regular file. *)
 
 val with_lock :
+  ?mode:[ `Shared | `Exclusive ] ->
   ?block:[ `Yes | `No | `Fibers | `For of float ] ->
   ?create:[ `Never | `If_missing of Eio.File.Unix_perm.t ] ->
   ?contents:string ->
@@ -380,10 +381,18 @@ val with_lock :
   _ Eio.Path.t ->
   (unit -> 'a) ->
   'a
-(** [with_lock path fn] opens (or creates) [path], takes an exclusive advisory
-    lock, and runs [fn ()] while holding it. Waiting for the operating-system
-    lock suspends only the calling fiber. The lock is released when [fn] returns
-    or raises.
+(** [with_lock path fn] opens (or creates) [path], takes an advisory lock, and
+    runs [fn ()] while holding it. Waiting for the operating-system lock
+    suspends only the calling fiber. The lock is released when [fn] returns or
+    raises.
+
+    [mode] is [`Exclusive] by default: one holder at a time. A [`Shared] lock
+    keeps out exclusive holders only, so shared holders are granted together;
+    between processes it is the POSIX record read lock, and on Linux a shared
+    [flock] too. The record lock belongs to the process, so the shared holders
+    of one file in this process keep one lock, on a descriptor of their own,
+    which the last of them lets go; a holder that joins them opens nothing. A
+    shared lock writes no [contents].
 
     [create] controls whether an absent rendezvous is created; the default,
     [`If_missing 0o600], creates it owner-only, and [`Never] raises
@@ -423,11 +432,13 @@ val with_lock :
       is not the lock's own regular file.
     @raise Invalid_argument
       if the opened rendezvous carries no Unix descriptor and its backend is not
-      {!Eio_fs_sync.Process_local}.
+      {!Eio_fs_sync.Process_local}, or if [mode] is [`Shared] and [contents] is
+      given.
     @raise Unix.Unix_error as [lockf]. *)
 
 val hold :
   sw:Eio.Switch.t ->
+  ?mode:[ `Shared | `Exclusive ] ->
   ?block:[ `Yes | `No | `Fibers | `For of float ] ->
   ?create:[ `Never | `If_missing of Eio.File.Unix_perm.t ] ->
   ?contents:string ->
@@ -436,7 +447,7 @@ val hold :
   unit
 (** [hold ~sw path] is {!with_lock} over [path] for the rest of [sw]'s life: it
     returns once the lock is taken, and the lock is released when [sw] finishes.
-    [block], [create], [contents] and [on_wait] are as {!with_lock}'s.
+    [mode], [block], [create], [contents] and [on_wait] are as {!with_lock}'s.
 
     @raise Lock_unavailable as {!with_lock} does.
     @raise Eio.Io as {!with_lock} does. *)
@@ -467,6 +478,7 @@ module Held : sig
 
   val take :
     sw:Eio.Switch.t ->
+    ?mode:[ `Shared | `Exclusive ] ->
     ?block:[ `Yes | `No | `Fibers | `For of float ] ->
     ?create:[ `Never | `If_missing of Eio.File.Unix_perm.t ] ->
     ?contents:string ->
@@ -474,11 +486,19 @@ module Held : sig
     _ Eio.Path.t ->
     t
   (** [take ~sw path] is {!with_lock} over [path], held from when it returns
-      until {!release} or the end of [sw], whichever comes first. [block],
-      [create], [contents] and [on_wait] are as {!with_lock}'s.
+      until {!release} or the end of [sw], whichever comes first. [mode],
+      [block], [create], [contents] and [on_wait] are as {!with_lock}'s.
 
       @raise Lock_unavailable as {!with_lock} does.
-      @raise Eio.Io as {!with_lock} does. *)
+      @raise Eio.Io as {!with_lock} does.
+      @raise Invalid_argument as {!with_lock} does. *)
+
+  type id = { dev : int64; ino : int64 }
+  (** The type for the identity of a file: its device and inode. *)
+
+  val id : t -> id
+  (** [id h] is the file [h] holds: the device and inode of the descriptor the
+      lock was taken through, whatever the name reaches afterwards. *)
 
   val restate : t -> string -> unit
   (** [restate h contents] replaces the lock file's contents with [contents]
@@ -490,12 +510,17 @@ module Held : sig
       @raise Lock_unavailable
         when another process took the lock after such a close; nothing is
         written.
-      @raise Invalid_argument if [h] has been released. *)
+      @raise Invalid_argument if [h] has been released or is held shared. *)
 
   val release : ?contents:string -> t -> unit
   (** [release ~contents h] writes [contents], when present, through the held
       descriptor and lets the lock go, returning once it is free. Releasing a
-      released lock, or one whose switch has ended, does nothing. *)
+      released lock, or one whose switch has ended, does nothing. A shared
+      holder lets go of its share: the operating-system lock is let go by the
+      last shared holder of the file in this process.
+
+      @raise Invalid_argument
+        if [contents] is given and [h] is held shared; nothing is released. *)
 end
 
 val await_record_lock :
@@ -538,13 +563,16 @@ module Lease : sig
     ?block:[ `Yes | `No | `Fibers | `For of float | `Readers ] ->
     ?create:[ `Never | `If_missing of Eio.File.Unix_perm.t ] ->
     ?contents:string ->
+    ?stamp:(string -> string) ->
     ?on_wait:(unit -> unit) ->
     _ Eio.Path.t ->
     t
   (** [take ~sw path] acquires the exclusive lease described by
       {!with_exclusive}. Its descriptor, process-local admission and gate remain
       held until {!release} or [sw]'s release hooks run. Acquisition has the
-      same cancellation and refusal behavior as {!with_exclusive}. *)
+      same cancellation and refusal behavior as {!with_exclusive}. [stamp]
+      prepares [contents] once the lease is acquired, immediately before the
+      write. It does not prepare the gate's record. *)
 
   val release : t -> unit
   (** [release lease] closes this holder's descriptor and gives back its
