@@ -212,10 +212,13 @@ val extents :
     neither of which [Unix] binds. The file is written back first, so the bytes
     written before the call are placed.
 
-    The answer stops at the first hole, the end of the range, [max], or bytes
-    the filesystem accepted but has not placed, written since. A walk steps past
-    the last extent returned and asks again, ending when the answer is empty.
-    [max] is the batch, so one system-thread hop covers many extents.
+    Bytes with no device address are stepped over: a hole, which {!seek_data}
+    may call data since [lseek] lets a filesystem report a hole as data, and
+    bytes written since the call began. An extent allocated and not yet written
+    holds its blocks, so it is answered. The answer ends at the end of the range
+    or at [max]; a walk steps past the last extent returned and asks again,
+    ending when the answer is empty. [max] is the batch, so one system-thread
+    hop covers many extents.
 
     @raise Invalid_argument
       if [max] is not between 1 and 65536, or [offset] or [length] is negative.
