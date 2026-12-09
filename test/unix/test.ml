@@ -182,4 +182,5 @@ let () =
           Test_volume.suite;
           Test_extents.suite;
           Test_lock_mode.suite;
+          Test_error.suite;
         ]
