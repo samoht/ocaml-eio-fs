@@ -151,6 +151,7 @@ let () =
           Test_lease.suite;
           Test_link.suite;
           Test_hard_link.suite;
+          Test_grant.suite;
           Test_clone_files.suite;
           Test_publish_files.suite;
           Test_remove_files.suite;
