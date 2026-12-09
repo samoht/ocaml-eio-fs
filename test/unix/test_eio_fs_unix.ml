@@ -3131,8 +3131,8 @@ let test_switch_lease_cancel () =
    waited for by an exclusive take with [`Readers], which takes the lease
    once the look lets go; an exclusive holder refuses it, and a take with no
    gate is refused before it takes anything. A take that read the look as a
-   holder, as [`No] does, refuses a lease nobody keeps: the failure mq's
-   lease takers, build slots and run lock met under readers. *)
+   holder, as [`No] does, refuses a lease nobody keeps: the failure
+   lease takers, build slots and run locks met under readers. *)
 let test_lease_waits_out_readers () =
   with_real_dir_env @@ fun _env dir ->
   let lock = dir / "readers" and gate = dir / "readers.gate" in
@@ -3174,7 +3174,7 @@ let test_lease_waits_out_readers () =
    domain blocked, so no fiber runs in between. That process is refused, and
    this take is granted as the reader let go, while it still runs. A take
    that read the holders once, before its blocking take, let that process in
-   and waited behind it for its whole hold: mq's task leases did so. *)
+   and waited behind it for its whole hold. *)
 let test_lease_waits_for_readers_alone () =
   with_real_dir_env @@ fun _env dir ->
   let lock = dir / "readers" and gate = dir / "readers.gate" in

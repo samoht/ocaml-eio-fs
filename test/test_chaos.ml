@@ -1750,7 +1750,7 @@ let test_crash_keeps_an_entry_planted_by_native_name () =
         "the planted entry is in the image" "DEVICE"
         (Eio.Path.load (post / "device.img")))
 
-(* A child makes a directory and a file in it by name, as mq's replay task
+(* A child makes a directory and a file in it by name, as a Git ref store
    makes refs/notes/ and its ref, and the run then replaces the file through
    the wrapper with a lock renamed over it. A barrier on the directory the
    child made commits the rename; with no barrier the rename is lost, and the
@@ -1761,24 +1761,24 @@ let rename_over_a_childs_file ~barrier =
     (fun fs ->
       let notes = Eio.Path.native_exn fs ^ "/notes" in
       Unix.mkdir notes 0o755;
-      Out_channel.with_open_bin (notes ^ "/mq") (fun oc ->
+      Out_channel.with_open_bin (notes ^ "/ref") (fun oc ->
           output_string oc "child");
       Eio.Path.with_open_out ~create:(`Exclusive 0o644)
-        (fs / "notes" / "mq.lock")
+        (fs / "notes" / "ref.lock")
         (fun file ->
           Eio.File.pwrite_all file ~file_offset:(i63 0)
             [ Cstruct.of_string "run" ];
           Eio.File.sync file);
-      Eio.Path.rename (fs / "notes" / "mq.lock") (fs / "notes" / "mq");
+      Eio.Path.rename (fs / "notes" / "ref.lock") (fs / "notes" / "ref");
       if barrier then Eio_fs_sync.sync_dir (fs / "notes"))
     ~check:(fun post ->
       Alcotest.(check string)
         "the ref the image holds"
         (if barrier then "run" else "child")
-        (Eio.Path.load (post / "notes" / "mq"));
+        (Eio.Path.load (post / "notes" / "ref"));
       Alcotest.(check bool)
         "no lock is left" true
-        (absent (post / "notes" / "mq.lock")))
+        (absent (post / "notes" / "ref.lock")))
 
 let test_crash_kept_barrier_on_a_childs_directory () =
   rename_over_a_childs_file ~barrier:true

@@ -23,7 +23,7 @@ let test_fits_its_container () =
    what the Data volume uses and what the container has free leave out at
    least the System volume's gigabytes of the container's size. Catches the
    container's used space given as the volume's: on 2026-11-15 the band read
-   /Volumes/mq using 3795673223168 bytes, statfs's blocks less its free
+   a scratch volume using 3795673223168 bytes, statfs's blocks less its free
    blocks, the container's, where df and diskutil read 859.5 GB. *)
 let test_not_its_container () =
   if Sys.file_exists "/System/Volumes/Data" then begin
