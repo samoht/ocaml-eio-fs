@@ -699,10 +699,12 @@ CAMLprim value caml_eio_fs_seek_hole(value fd_v, value offset_v)
 }
 
 /* Fills [out] with up to [max] extents backing [offset, offset + length), in
-   increasing logical order and contiguous in logical space, stopping at a
-   hole, at the end of the range, or when [max] is reached. Returns how many
-   were filled, or -1 with *err and *what set. Runs with the runtime system
-   released, so it allocates nothing on the OCaml heap. */
+   increasing logical order. Bytes with no physical placement -- a hole, which
+   lseek(2) lets a filesystem report as data, or bytes written since the
+   write-back -- are stepped over, so the answer ends only at the end of the
+   range or when [max] is reached. Returns how many were filled, or -1 with
+   *err and *what set. Runs with the runtime system released, so it allocates
+   nothing on the OCaml heap. */
 static long eio_fs_extents_fill(int fd, int64_t offset, int64_t length,
                                 long max, struct eio_fs_extent *out, int *err,
                                 const char **what)
@@ -731,87 +733,99 @@ static long eio_fs_extents_fill(int fd, int64_t offset, int64_t length,
     arg.l2p_contigbytes = (off_t)(end - at);
     if (fcntl(fd, F_LOG2PHYS_EXT, &arg) < 0) {
       if (errno == ERANGE || errno == ENXIO)
-        break; /* nothing allocated at this offset */
+        break; /* nothing allocated at or past this offset */
       *err = errno;
       *what = "F_LOG2PHYS_EXT";
       return -1;
     }
-    /* A hole is not an error here: the call succeeds over one and reports a
-       device offset of -1 with the hole's own length. A caller that only reads
-       l2p_contigbytes therefore counts holes as physical pieces and reads a
-       negative device address, so the offset is what says whether there is an
-       answer. */
-    if (arg.l2p_contigbytes <= 0 || arg.l2p_devoffset < 0)
+    if (arg.l2p_contigbytes <= 0)
       break;
     int64_t contiguous = (int64_t)arg.l2p_contigbytes;
     if (contiguous > end - at)
       contiguous = end - at;
-    out[n].logical = at;
-    out[n].physical = (int64_t)arg.l2p_devoffset;
-    out[n].length = contiguous;
-    n++;
+    /* A hole is not an error here: the call succeeds over one and reports a
+       device offset of -1 with the hole's own length. That length steps the
+       walk past it; read as an extent, it would count a hole as a physical
+       piece at a negative device address. */
+    if (arg.l2p_devoffset >= 0) {
+      out[n].logical = at;
+      out[n].physical = (int64_t)arg.l2p_devoffset;
+      out[n].length = contiguous;
+      n++;
+    }
     at += contiguous;
   }
 #elif defined(__linux__)
   /* FIEMAP answers about a whole range in one ioctl, which is what makes the
      batch worth having here: [max] extents cost one syscall rather than
-     [max]. It reports the extent CONTAINING the range's start, which can
-     begin before it, so the first answer is clamped; the last is clamped to
-     the range's end. Any gap between two answers is a hole, and the walk
-     stops there, so both platforms answer the same question. */
+     [max]. It lists the extents that overlap the range and nothing for a
+     hole; the first can begin before the range's start and the last end past
+     its end, so each is clamped to the range. */
   size_t bytes = sizeof(struct fiemap) + (size_t)max * sizeof(struct fiemap_extent);
-  struct fiemap *map = calloc(1, bytes);
+  struct fiemap *map = malloc(bytes);
   if (map == NULL) {
     *err = ENOMEM;
     *what = "FS_IOC_FIEMAP";
     return -1;
   }
-  map->fm_start = (__u64)offset;
-  map->fm_length = (__u64)length;
-  map->fm_extent_count = (__u32)max;
-  /* A filesystem that allocates at writeback (ext4, XFS) gives bytes written
-     and not yet synced no block, so the file is written back before it is
-     mapped. */
-  map->fm_flags = FIEMAP_FLAG_SYNC;
-  if (ioctl(fd, FS_IOC_FIEMAP, map) < 0) {
-    *err = errno;
-    *what = "FS_IOC_FIEMAP";
-    free(map);
-    return -1;
-  }
-  int64_t expected = offset;
+  int64_t at = offset;
   int64_t end = offset + length;
-  for (__u32 i = 0; i < map->fm_mapped_extents && n < max; i++) {
-    struct fiemap_extent *e = &map->fm_extents[i];
-    /* An extent written since the sync has no block address yet, so there is
-       no physical answer to give about it. That ends the batch the same way a
-       hole does. It is tested first, since a delayed extent is also
-       FIEMAP_EXTENT_UNKNOWN. */
-    if (e->fe_flags & (FIEMAP_EXTENT_DELALLOC | FIEMAP_EXTENT_UNWRITTEN))
-      break;
-    if (e->fe_flags & FIEMAP_EXTENT_UNKNOWN) {
-      *err = EOPNOTSUPP;
+  /* A filesystem that allocates at writeback (ext4, XFS) gives bytes written
+     and not yet synced no block, so the first call writes the file back
+     before it is mapped. */
+  __u32 sync = FIEMAP_FLAG_SYNC;
+  while (n < max && at < end) {
+    __u32 asked = (__u32)(max - n);
+    memset(map, 0, bytes);
+    map->fm_start = (__u64)at;
+    map->fm_length = (__u64)(end - at);
+    map->fm_extent_count = asked;
+    map->fm_flags = sync;
+    sync = 0;
+    if (ioctl(fd, FS_IOC_FIEMAP, map) < 0) {
+      *err = errno;
       *what = "FS_IOC_FIEMAP";
       free(map);
       return -1;
     }
-    int64_t logical = (int64_t)e->fe_logical;
-    int64_t elength = (int64_t)e->fe_length;
-    int64_t lead = expected - logical;
-    if (lead < 0 || lead >= elength)
-      break; /* a hole, or an answer that starts past where we are */
-    int64_t physical = (int64_t)e->fe_physical + lead;
-    int64_t contiguous = elength - lead;
-    if (contiguous > end - expected)
-      contiguous = end - expected;
-    if (contiguous <= 0)
-      break;
-    out[n].logical = expected;
-    out[n].physical = physical;
-    out[n].length = contiguous;
-    n++;
-    expected += contiguous;
-    if (expected >= end)
+    int64_t from = at;
+    int last = map->fm_mapped_extents < asked;
+    for (__u32 i = 0; i < map->fm_mapped_extents; i++) {
+      struct fiemap_extent *e = &map->fm_extents[i];
+      int64_t logical = (int64_t)e->fe_logical;
+      int64_t stop = logical + (int64_t)e->fe_length;
+      if (e->fe_flags & FIEMAP_EXTENT_LAST)
+        last = 1;
+      if (stop > at)
+        at = stop;
+      /* fiemap.rst: a delayed extent is one where "while there is data for
+         this extent, its physical location has not been allocated yet".
+         After the write-back only bytes written since are, and they are
+         stepped over as a hole is. It is tested first, since a delayed extent
+         is also FIEMAP_EXTENT_UNKNOWN. An unwritten extent "is allocated but
+         its data has not been initialized": it holds its blocks, so it is
+         placed. */
+      if (e->fe_flags & FIEMAP_EXTENT_DELALLOC)
+        continue;
+      if (e->fe_flags & FIEMAP_EXTENT_UNKNOWN) {
+        *err = EOPNOTSUPP;
+        *what = "FS_IOC_FIEMAP";
+        free(map);
+        return -1;
+      }
+      int64_t start = logical < from ? from : logical;
+      if (stop > end)
+        stop = end;
+      if (stop <= start)
+        continue;
+      out[n].logical = start;
+      out[n].physical = (int64_t)e->fe_physical + (start - logical);
+      out[n].length = stop - start;
+      n++;
+    }
+    /* A short answer, or one that ends on the file's last extent, leaves
+       nothing further; a full one is asked on from where it stopped. */
+    if (last || at <= from)
       break;
   }
   free(map);
