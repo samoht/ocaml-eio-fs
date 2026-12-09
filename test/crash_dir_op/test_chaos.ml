@@ -146,6 +146,42 @@ let test_after_rename () =
     "the destination never appeared" true
     (absent (post / "y"))
 
+(* The second rename of the same source to the same destination, as a ref
+   committed twice through its lock: [After_nth_dir_op] lets the first commit
+   and cuts once the second entered the journal. A trigger that fires on the
+   first match leaves [y] absent and [x] holding "one"; one that counts every
+   directory operation, not the matching ones, fires on the mkdir before. *)
+let test_after_second_rename () =
+  let ctl =
+    Crash.v ~policy:Drop_unsynced
+      ~trigger:
+        (Crash.After_nth_dir_op
+           { n = 2; kind = Crash.Rename { dest = "y" }; path = "x" })
+      ()
+  in
+  with_crash ctl @@ fun fs ->
+  save_synced (fs / "x") "one";
+  Crash.sync_metadata ctl;
+  Eio.Path.rename (fs / "x") (fs / "y");
+  Crash.sync_metadata ctl;
+  Alcotest.(check bool)
+    "the first rename did not fire" false (Crash.is_crashed ctl);
+  Eio.Path.mkdir ~perm:0o755 (fs / "sub");
+  save_synced (fs / "x") "two";
+  Crash.sync_metadata ctl;
+  Alcotest.(check bool)
+    "another operation did not fire" false (Crash.is_crashed ctl);
+  fires (fun () -> Eio.Path.rename (fs / "x") (fs / "y"));
+  Alcotest.(check bool)
+    "the crash fired on the second rename" true (Crash.is_crashed ctl);
+  let post = Crash.post_crash ctl in
+  Alcotest.(check string)
+    "the first rename stands" "one"
+    (Eio.Path.load (post / "y"));
+  Alcotest.(check string)
+    "the second rolled back" "two"
+    (Eio.Path.load (post / "x"))
+
 let suite =
   ( "chaos",
     [
@@ -156,4 +192,6 @@ let suite =
         test_matches_kind_and_path;
       Alcotest.test_case "after rmdir" `Quick test_after_rmdir;
       Alcotest.test_case "after rename" `Quick test_after_rename;
+      Alcotest.test_case "after the second rename" `Quick
+        test_after_second_rename;
     ] )

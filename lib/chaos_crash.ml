@@ -137,6 +137,8 @@ type trigger =
   | After_dir_op of { kind : op_kind; path : string }
       (** Crash once that directory operation has entered the metadata journal,
           before any following operation can commit it. *)
+  | After_nth_dir_op of { n : int; kind : op_kind; path : string }
+      (** As [After_dir_op], on the [n]th such operation (1-based). *)
 
 (* What a crash image holds of a change made other than through the
    wrapper. *)
@@ -157,6 +159,8 @@ type t = {
   mutable durable_locations : location list;
   mutable seq : int;
   mutable ops : int;
+  mutable dir_matches : int;
+      (* The directory operations [After_nth_dir_op] names, met so far. *)
   mutable crashed : bool;
   stopped : unit -> unit;
 }
@@ -757,7 +761,7 @@ let bump ctl fs ~kind ~offset ~len =
     | Nth_op n -> ctl.ops >= n
     (* A write records no journal entry, so the entry [After_dir_op] names
        cannot be this op. *)
-    | After_dir_op _ -> false
+    | After_dir_op _ | After_nth_dir_op _ -> false
     | After_write { path; file_offset } ->
         (match kind with `Write -> true | `Sync -> false)
         && String.equal path fs.rel && offset <= file_offset
@@ -776,6 +780,12 @@ let bump_metadata ctl ~path ~kind =
     | Nth_op n -> ctl.ops >= n
     | After_dir_op { kind = k; path = p } ->
         equal_op_kind k kind && String.equal p path
+    | After_nth_dir_op { n; kind = k; path = p } ->
+        equal_op_kind k kind && String.equal p path
+        && begin
+          ctl.dir_matches <- ctl.dir_matches + 1;
+          ctl.dir_matches = n
+        end
   in
   if fire && not ctl.crashed then do_crash ctl
 
@@ -1245,6 +1255,7 @@ let v ?(policy = Drop_unsynced) ?(trigger = Manual) ?(outside = Dropped)
     durable_locations = [];
     seq = 0;
     ops = 0;
+    dir_matches = 0;
     crashed = false;
   }
 
