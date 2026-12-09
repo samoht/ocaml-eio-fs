@@ -573,7 +573,8 @@ module Lease : sig
       file description. Readers may overlap, including fibers of this process.
       An exclusive lease or {!with_lock} excludes these readers. The creation,
       wait, cancellation and path checks are those of {!with_exclusive}; readers
-      take no gate and do not replace the rendezvous contents.
+      take no gate and do not replace the rendezvous contents. With [`Never],
+      read access to the existing rendezvous suffices.
 
       Returning closes the callback's descriptor without unlocking. An inherited
       descriptor keeps the hold until its last copy closes. {!unlock} releases
@@ -588,10 +589,16 @@ module Lease : sig
       kernel's blocking shared request, which the thread that made it lets go as
       it is granted, before it answers. So an exclusive take waiting behind the
       holder is never held off by this wait, however long the waiting fiber's
-      domain takes to run it again. [on_wait ()] is called once if the lease is
-      held, before the wait. A cancelled wait answers at the cancel, as
-      {!with_exclusive}'s does. The path checks are those of {!with_exclusive}.
-  *)
+      domain takes to run it again. The fibers of this process waiting for one
+      lease's release share one such request, one thread and one pipe, which a
+      look joins while it is unanswered and the last waiter to leave withdraws.
+      [on_wait ()] is called once if the lease is held, before the wait. A
+      cancelled wait answers at the cancel, as {!with_exclusive}'s does. The
+      path checks are those of {!with_exclusive}. *)
+
+  val kernel_requests : unit -> int
+  (** [kernel_requests ()] is the number of blocking [flock] requests this
+      process has made for a lease, each on a thread and a pipe of its own. *)
 end
 
 val lock_section :

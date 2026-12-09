@@ -21,6 +21,9 @@ external flock_wait_start :
 external flock_wait_end : flock_wait -> bool -> bool
   = "caml_eio_fs_flock_wait_end"
 
+external flock_wait_answered : flock_wait -> bool
+  = "caml_eio_fs_flock_wait_answered"
+
 external darwin_full_fsync : Unix.file_descr -> unit
   = "caml_eio_fs_darwin_full_fsync"
 
@@ -261,6 +264,17 @@ let rec unwrapped_dir dir =
   | Some base -> unwrapped_dir base
   | None -> dir
 
+(* The directory beneath every wrapper, the crash model's too, for a lock: a
+   flock(2) is kernel state on a descriptor, which neither wrapper models,
+   and a file either opens for reading carries none of its base's. *)
+let rec lock_dir dir =
+  match Eio_fs.Chaos.base_dir dir with
+  | Some base -> lock_dir base
+  | None -> (
+      match Eio_fs.Chaos.Crash.base_dir dir with
+      | Some base -> lock_dir base
+      | None -> dir)
+
 external rename_exclusive_at :
   Unix.file_descr -> string -> Unix.file_descr -> string -> unit
   = "caml_eio_fs_rename_exclusive"
@@ -389,6 +403,20 @@ let held_by_a_process fd =
 type lock_key = int64 * int64
 (** The device and inode a record lock is held on. *)
 
+(* A look's kernel request, shared by every fiber of this process that waits
+   for the release of one file ([local_lock.look]): the request is made on a
+   descriptor of its own, a duplicate of the first waiter's, so no waiter's
+   leaving closes it under the thread; the last to leave joins it. *)
+type look_wait = {
+  look_fd : Unix.file_descr;
+  answered : Unix.file_descr;
+  notify : Unix.file_descr;
+  wait : flock_wait;
+  mutable waiters : int;
+  mutable outcome : (unit, exn) result option;
+      (** The thread's answer, once a waiter woken by it joined the thread. *)
+}
+
 type local_lock = {
   mutex : Eio.Mutex.t;
   mutable users : int;
@@ -402,6 +430,9 @@ type local_lock = {
   mutable file : Eio.File.ro_ty Eio.Resource.t option;
       (** The holder's own descriptor on the file, once it has opened it: an ask
           from this process reads it rather than opening one of its own. *)
+  mutable look : look_wait option;
+      (** The kernel request a new look at the file joins, while it is not
+          answered. *)
 }
 
 let local_locks : (lock_key, local_lock) Hashtbl.t = Hashtbl.create 16
@@ -425,6 +456,7 @@ let shared_mutex table key =
           holding = false;
           parked = [];
           file = None;
+          look = None;
         }
       in
       Hashtbl.add table key lock;
@@ -794,13 +826,6 @@ let open_lock_file ~sw ~name
           | exception Eio.Io (Eio.Fs.E (Eio.Fs.Not_found _), _) ->
               not_a_lock_file name))
 
-(* What is held once the exclusion is taken, whichever locks carry it: the
-   descriptor is weighed against the name it was opened by, the holder's
-   diagnostics are written through it, and the caller runs. *)
-let settle ~name ~opened ~contents ~file path =
-  check_locked_file ~name ~opened path;
-  Option.iter (update_lock_contents file) contents
-
 let block_patience ~sw = function
   | `Yes -> (Wait, Wait)
   | `No -> (Refuse, Refuse)
@@ -846,6 +871,8 @@ let open_keyed ~taken ~key open_rendezvous =
   taken (fun () -> Eio.Resource.close file);
   (file, opened)
 
+let kernel_requests = Atomic.make 0
+
 module Flock = struct
   let rec acquire ~shared fd ~nonblocking =
     match
@@ -859,24 +886,129 @@ module Flock = struct
     Eio_unix.run_in_systhread ~label:"eio-fs-lease-lock" (fun () ->
         acquire ~shared fd ~nonblocking)
 
-  (* Its thread runs no OCaml, so a domain whose wait is cancelled ends. A
-     [look] is let go by that thread as it is granted. *)
-  let await_release ~look ~shared fd =
+  (* Its thread runs no OCaml, so a domain whose wait is cancelled ends. *)
+  let await_release ~shared fd =
+    Atomic.incr kernel_requests;
     await_lock_request ~finish:flock_wait_end
       ~start:(fun notify ->
-        flock_wait_start fd notify
-          (if look then Look else Hold (if shared then Shared else Exclusive)))
+        flock_wait_start fd notify (Hold (if shared then Shared else Exclusive)))
       ~let_go:(fun () -> flock_unlock_native fd)
 
-  (* A [look] holds nothing once answered: the lock it was granted is let go
-     before it returns, without waiting, on the thread that asked. *)
-  let use_os_lock ?(look = false) ~shared ~patience ~refused ~on_wait fd fn =
+  (* A descriptor on [local]'s file closed, or parked with the fiber that
+     holds its record lock, as {!let_go_of} does. *)
+  let close_or_park local fd =
+    let closes_now =
+      Stdlib.Mutex.protect tables_mutex @@ fun () ->
+      if local.holding then begin
+        local.parked <- fd :: local.parked;
+        false
+      end
+      else true
+    in
+    if closes_now then Unix.close fd
+
+  let start_look local fd =
+    let look_fd = Unix.dup ~cloexec:true fd in
+    match Unix.pipe ~cloexec:true () with
+    | exception e ->
+        Unix.close look_fd;
+        raise e
+    | answered, notify -> (
+        match flock_wait_start look_fd notify Look with
+        | wait ->
+            Atomic.incr kernel_requests;
+            let w =
+              { look_fd; answered; notify; wait; waiters = 1; outcome = None }
+            in
+            local.look <- Some w;
+            w
+        | exception e ->
+            List.iter Unix.close [ look_fd; answered; notify ];
+            raise e)
+
+  (* The unanswered request a look joins, or a new one: a request answered
+     before this look's own try failed is no wait for a release after it. *)
+  let join_look local fd =
+    Stdlib.Mutex.protect tables_mutex @@ fun () ->
+    match local.look with
+    | Some w when w.outcome = None && not (flock_wait_answered w.wait) ->
+        w.waiters <- w.waiters + 1;
+        w
+    | Some _ | None -> start_look local fd
+
+  let forget_look local w =
+    match local.look with
+    | Some current when current == w -> local.look <- None
+    | Some _ | None -> ()
+
+  let close_look local w =
+    Unix.close w.answered;
+    Unix.close w.notify;
+    close_or_park local w.look_fd
+
+  (* A waiter the answer woke: the first joins the thread, under the table's
+     mutex since the thread has answered, and every one reads its outcome. *)
+  let answered_look local w =
+    let outcome, last =
+      Stdlib.Mutex.protect tables_mutex @@ fun () ->
+      let outcome =
+        match w.outcome with
+        | Some outcome -> outcome
+        | None ->
+            let outcome =
+              match flock_wait_end w.wait false with
+              | _ -> Ok ()
+              | exception e -> Error e
+            in
+            w.outcome <- Some outcome;
+            forget_look local w;
+            outcome
+      in
+      w.waiters <- w.waiters - 1;
+      (outcome, w.waiters = 0)
+    in
+    if last then close_look local w;
+    match outcome with Ok () -> () | Error e -> raise e
+
+  (* A cancelled waiter: the last withdraws a request no waiter joined. *)
+  let cancelled_look local w =
+    let last, unjoined =
+      Stdlib.Mutex.protect tables_mutex @@ fun () ->
+      w.waiters <- w.waiters - 1;
+      if w.waiters = 0 then forget_look local w;
+      (w.waiters = 0, w.outcome = None)
+    in
+    if last then begin
+      if unjoined && flock_wait_end w.wait true then
+        flock_unlock_native w.look_fd;
+      close_look local w
+    end
+
+  (* A look's wait, which the thread that asked lets go as it is granted. *)
+  let await_look local fd =
+    let w = join_look local fd in
+    match Eio_unix.await_readable w.answered with
+    | () -> answered_look local w
+    | exception (Eio.Cancel.Cancelled _ as e) ->
+        cancelled_look local w;
+        raise e
+
+  let await ?look ~shared fd =
+    match look with
+    | Some local -> await_look local fd
+    | None -> await_release ~shared fd
+
+  (* A [look] at [local]'s file holds nothing once answered: the lock it was
+     granted is let go before it returns, without waiting, on the thread that
+     asked, and the fibers of this process that wait for one file's release
+     share one kernel request. *)
+  let use_os_lock ?look ~shared ~patience ~refused ~on_wait fd fn =
     let acquired = ref false in
     let ask ~nonblocking =
       Eio.Cancel.protect @@ fun () ->
       match flock ~shared fd ~nonblocking with
       | () ->
-          if look then flock_unlock_native fd;
+          if Option.is_some look then flock_unlock_native fd;
           acquired := true
       | exception
           Unix.Unix_error ((Unix.EAGAIN | Unix.EWOULDBLOCK | Unix.EACCES), _, _)
@@ -888,7 +1020,7 @@ module Flock = struct
         ask ~nonblocking:true;
         if not !acquired then begin
           on_wait ();
-          await_release ~look ~shared fd;
+          await ?look ~shared fd;
           acquired := true
         end
     | Refuse -> ask ~nonblocking:true
@@ -900,7 +1032,7 @@ module Flock = struct
           acquired :=
             Eio.Fiber.first
               (fun () ->
-                await_release ~look ~shared fd;
+                await ?look ~shared fd;
                 true)
               (fun () ->
                 Eio.Promise.await (Lazy.force lapsed);
@@ -985,11 +1117,11 @@ let take_inode_gate ~taken ~shared ~patience ~on_wait ~name ~opened_first local
   end;
   !release_reader
 
-let take_lease_lock ~look ~shared ~patience ~on_wait ~name file =
+let take_lease_lock ?look ~shared ~patience ~on_wait ~name file =
   match Eio_unix.Resource.fd_opt file with
   | Some fd ->
       Eio_unix.Fd.use_exn "Eio_fs_unix.Lease.acquire" fd @@ fun raw_fd ->
-      Flock.use_os_lock ~look ~shared ~patience
+      Flock.use_os_lock ?look ~shared ~patience
         ~refused:(fun () -> refusal ~name ~holder:None file)
         ~on_wait raw_fd ignore
   | None ->
@@ -997,17 +1129,16 @@ let take_lease_lock ~look ~shared ~patience ~on_wait ~name file =
         "Eio_fs_unix.Lease: %s: the rendezvous carries no Unix file descriptor"
         name
 
-let rec acquire ~sw ?lease
+let rec acquire_file ~sw ~open_file ~on_locked ?lease
     ?(block : [ `Yes | `No | `Fibers | `For of float ] = `Yes) ?patience
-    ?(create : [ `Never | `If_missing of Eio.File.Unix_perm.t ] =
-      `If_missing 0o600) ?contents ?(on_wait = ignore) path =
+    ?(on_wait = ignore) path =
   let name = lock_name path in
   let steps = ref [] in
   let taken give_back = steps := give_back :: !steps in
   let shared = match lease with Some (`Shared | `Look) -> true | _ -> false in
   let look = lease = Some `Look in
   let open_rendezvous () =
-    let file = open_lock_file ~sw ~name ~create path in
+    let file = open_file ~sw ~name path in
     (file, (Eio.File.stat file : Eio.File.Stat.t))
   in
   match
@@ -1040,18 +1171,28 @@ let rec acquire ~sw ?lease
     | None ->
         take_record_lock ~taken ~patience:processes ~on_wait ~name file path
     | Some _ ->
-        take_lease_lock ~look ~shared ~patience:processes ~on_wait ~name file);
-    settle ~name ~opened ~contents ~file path;
+        take_lease_lock
+          ?look:(if look then Some local else None)
+          ~shared ~patience:processes ~on_wait ~name file);
+    check_locked_file ~name ~opened path;
+    on_locked file;
     (file, release_reader)
   with
   | file, release_reader -> (file, (fun () -> let_go steps), release_reader)
   | exception Renamed ->
       let_go steps;
-      acquire ~sw ?lease ~block ?patience ~create ?contents ~on_wait path
+      acquire_file ~sw ~open_file ~on_locked ?lease ~block ?patience ~on_wait
+        path
   | exception e ->
       let bt = Printexc.get_raw_backtrace () in
       let_go steps;
       Printexc.raise_with_backtrace e bt
+
+let acquire ~sw ?lease ?block ?patience ?(create = `If_missing 0o600) ?contents
+    ?on_wait path =
+  let on_locked file = Option.iter (update_lock_contents file) contents in
+  acquire_file ~sw ~open_file:(open_lock_file ~create) ~on_locked ?lease ?block
+    ?patience ?on_wait path
 
 let with_lock ?block ?create ?contents ?on_wait path fn =
   Eio.Switch.run @@ fun sw ->
@@ -1236,10 +1377,32 @@ module Lease = struct
     t.release_reader ()
 
   let release t = t.let_go ()
+  let kernel_requests () = Atomic.get kernel_requests
 
   let taken ~sw ~lease ?patience ?block ?create ?contents ?on_wait path =
     let file, let_go, release_reader =
-      acquire ~sw ~lease ?patience ?block ?create ?contents ?on_wait path
+      match (lease, create) with
+      | (`Shared | `Look), Some `Never ->
+          (* Opened through the wrapper, which sees the open as it sees any,
+             its faults and a power cut included, and again beneath every
+             wrapper ({!lock_dir}), where the lease, a flock(2) on the
+             descriptor, is taken on the base's file. *)
+          let open_file ~sw ~name:_ ((dir, name) as path) =
+            let dir = (dir :> Eio.Fs.dir_ty Eio.Resource.t) in
+            match lock_dir dir with
+            | base when base == dir -> Eio.Path.open_in ~sw path
+            | base ->
+                Eio.Switch.run (fun sw ->
+                    Eio.Resource.close (Eio.Path.open_in ~sw path));
+                Eio.Path.open_in ~sw (base, name)
+          in
+          acquire_file ~sw ~open_file ~on_locked:ignore ~lease ?patience ?block
+            ?on_wait path
+      | _ ->
+          let file, let_go, release_reader =
+            acquire ~sw ~lease ?patience ?block ?create ?contents ?on_wait path
+          in
+          ((file :> Eio.File.ro_ty Eio.Resource.t), let_go, release_reader)
     in
     match Eio_unix.Resource.fd_opt file with
     | Some fd ->
@@ -1266,7 +1429,9 @@ module Lease = struct
   (* A gate is taken as any exclusive lease is, and taken again when the file
      it locked is no longer the one its name holds: a remover of the lease
      unlinks the gate it holds, and a take that waited on it takes the file
-     its name holds now. *)
+     its name holds now. Each take again needs another process to have
+     unlinked or replaced the gate between this one's open and its lock, so
+     the takes are bounded by the replacements others make. *)
   let rec take_gate ~sw ~patience ~on_wait ~create ~contents gate =
     match
       taken ~sw ~lease:`Exclusive ~patience ~on_wait ~create ~contents gate

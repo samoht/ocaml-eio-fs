@@ -126,6 +126,12 @@ val crash : t -> unit
 val is_crashed : t -> bool
 (** [is_crashed t] is [true] once a crash has fired. *)
 
+val base_dir : _ Eio.Resource.t -> Eio.Fs.dir_ty Eio.Resource.t option
+(** [base_dir dir] is the directory wrapped by {!wrap}, when [dir] is such a
+    wrapper or a directory opened through one. Backend extensions use it only
+    after the wrapper has observed the path operation that precedes their own
+    operation, and only for state the model does not track: a lock. *)
+
 val post_crash : t -> base_dir
 (** [post_crash t] crashes [t] if it has not already crashed, and is the base
     directory over the crashed image: a fresh, unperturbed handle that a test
