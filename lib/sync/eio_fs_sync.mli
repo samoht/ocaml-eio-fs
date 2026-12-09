@@ -157,12 +157,22 @@ val publish :
   ?mode:[ `Replace | `Exclusive ] ->
   ?rename:Rename.t ->
   ?tmp:'a Eio.Path.t ->
+  ?seed:('a Eio.Path.t -> bool) ->
   'a Eio.Path.t ->
   (Eio.Flow.sink_ty Eio.Resource.t -> 'b) ->
   'b
-(** [publish ~config ~mode ~rename ~tmp path write] publishes [path]'s contents
-    atomically and durably: [write] streams into a temporary, which is fsynced,
-    moved to [path], and whose directory is barriered with {!sync_parent}.
+(** [publish ~config ~mode ~rename ~tmp ~seed path write] publishes [path]'s
+    contents atomically and durably: [write] streams into a temporary, which is
+    fsynced, moved to [path], and whose directory is barriered with
+    {!sync_parent}.
+
+    [seed tmp] runs first, on the temporary's name before it exists, and is
+    [true] when it created the file there itself, as a copy-on-write clone of an
+    existing file creates its destination: [write] then streams after the seed's
+    bytes, which {!type-config.field-max_bytes} does not count, and the
+    temporary takes {!type-config.field-perm}. [false], the default, leaves the
+    name to the exclusive open. A seed that raises [Already_exists] is a taken
+    name, drawn again as below.
 
     [mode] defaults to [`Replace]. [`Exclusive] refuses an existing target
     atomically, using [rename] for directory backends without a registered

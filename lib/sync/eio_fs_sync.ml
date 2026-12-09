@@ -151,19 +151,45 @@ module Bounded_sink = struct
     t.written <- Int64.add t.written (Int64.of_int count);
     count
 
+  (* A source's own buffers when it lends them; otherwise one buffer, of
+     what the sink may still take and one byte more, so that a value past
+     the limit is refused on its first read, up to 128 KiB: a value of a
+     few hundred bytes, which most are, costs no 128 KiB buffer. *)
   let copy t ~src =
-    (* Larger than Eio's 4 KiB fallback, without buffering the value whole. *)
-    let buf = Cstruct.create 131_072 in
+    let (Eio.Resource.T (s, ops)) = src in
+    let module Src = (val Eio.Resource.get ops Eio.Flow.Pi.Source) in
     let rec write_all chunk =
       if not (Cstruct.is_empty chunk) then
         let written = single_write t [ chunk ] in
         write_all (Cstruct.shift chunk written)
     in
+    let rsb =
+      List.find_map
+        (function Eio.Flow.Read_source_buffer f -> Some (f s) | _ -> None)
+        Src.read_methods
+    in
     try
-      while true do
-        let read = Eio.Flow.single_read src buf in
-        write_all (Cstruct.sub buf 0 read)
-      done
+      match rsb with
+      | Some rsb ->
+          while true do
+            rsb (fun bufs ->
+                List.fold_left
+                  (fun n buf ->
+                    write_all buf;
+                    n + Cstruct.length buf)
+                  0 bufs)
+          done
+      | None ->
+          let left = Int64.sub t.max_bytes t.written in
+          let size =
+            if Int64.compare left 131_071L >= 0 then 131_072
+            else max 1 (Int64.to_int left + 1)
+          in
+          let buf = Cstruct.create size in
+          while true do
+            let read = Eio.Flow.single_read src buf in
+            write_all (Cstruct.sub buf 0 read)
+          done
     with End_of_file -> ()
 end
 
@@ -187,7 +213,22 @@ let fresh_tmp (dir, target) = (dir, fresh_name target)
 let same_file (a : Eio.File.Stat.t) (b : Eio.File.Stat.t) =
   Int64.equal a.dev b.dev && Int64.equal a.ino b.ino
 
-let produce ~config ~requested_tmp ((dir, target) as path) write =
+(* [with_temporary ~config ?seed ~owned tmp f] is [f] over the temporary [tmp],
+   opened exclusively, or appended to once [seed] has created it, as
+   clonefile(2) creates its destination; [owned] is set once [tmp] is this
+   publication's. *)
+let with_temporary ~config ?seed ~owned tmp f =
+  let seeded = match seed with None -> false | Some seed -> seed tmp in
+  if seeded then begin
+    owned := true;
+    Eio.Path.with_open_out ~append:true ~create:`Never tmp f
+  end
+  else
+    Eio.Path.with_open_out ~create:(`Exclusive config.perm) tmp (fun file ->
+        owned := true;
+        f file)
+
+let produce ~config ~requested_tmp ?seed ((dir, target) as path) write =
   let rec produce collisions =
     let tmp =
       match requested_tmp with Some tmp -> tmp | None -> fresh_tmp path
@@ -203,8 +244,7 @@ let produce ~config ~requested_tmp ((dir, target) as path) write =
     in
     try
       let result =
-        Eio.Path.with_open_out ~create:(`Exclusive config.perm) tmp (fun file ->
-            owned := true;
+        with_temporary ~config ?seed ~owned tmp (fun file ->
             let tmp_stat = Eio.File.stat file in
             (match Eio.Path.stat ~follow:false path with
             | target_stat when same_file tmp_stat target_stat ->
@@ -240,9 +280,11 @@ let check_config config =
 (* Write a temporary, push its bytes to stable storage, rename it over the
    target, and barrier the target's directory. *)
 let publish_file ~config ?(mode = `Replace) ?(rename = Rename.capability)
-    ?tmp:requested_tmp path write =
+    ?tmp:requested_tmp ?seed path write =
   check_config config;
-  let tmp, owned, cleanup, result = produce ~config ~requested_tmp path write in
+  let tmp, owned, cleanup, result =
+    produce ~config ~requested_tmp ?seed path write
+  in
   (try
      Eio.Cancel.protect @@ fun () ->
      (match mode with
@@ -255,8 +297,8 @@ let publish_file ~config ?(mode = `Replace) ?(rename = Rename.capability)
      raise e);
   result
 
-let publish ~config ?mode ?rename ?tmp path write =
-  publish_file ~config ?mode ?rename ?tmp path (fun file ->
+let publish ~config ?mode ?rename ?tmp ?seed path write =
+  publish_file ~config ?mode ?rename ?tmp ?seed path (fun file ->
       let sink = (file :> Eio.Flow.sink_ty Eio.Resource.t) in
       write (bounded_sink ~max_bytes:config.max_bytes sink))
 
