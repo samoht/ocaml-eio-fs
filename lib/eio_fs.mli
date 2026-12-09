@@ -56,15 +56,36 @@ module Nofollow : sig
     ('a, string) Stdlib.result
   (** [with_regular path f] is [f file stat], [file] the file at [path] opened
       as [Eio.Path.open_in ~follow:false] does and [stat] its validated
-      descriptor stat, when [path] is a regular file of one link before opening
-      and the opened regular file has at most one link. An opened descriptor
-      remains readable when its last name is removed or replaced. Otherwise it
-      is [Error] saying what it is, [a symbolic link, not a regular file] or
+      descriptor stat, when [path] is a regular file of at most one link before
+      opening and the opened regular file has at most one link. A file of no
+      link is one whose last name a rename replaced: the stat of a path answers
+      it when the rename lands between its lookup and its read of the
+      attributes, and an opened descriptor remains readable. Otherwise it is
+      [Error] saying what it is, [a symbolic link, not a regular file] or
       [a file of 2 links], and [f] is not called: the check before the open
       refuses what an open or a read could wait on for ever, a FIFO, or read
       without end, a device.
 
       @raise Eio.Io when the stat or the open fails, or as [f] raises. *)
+
+  val read_at : _ Eio.File.ro -> offset:int -> int -> string
+  (** [read_at file ~offset n] is the [n] bytes of [file] from byte [offset],
+      fewer when it ends sooner, [""] when [offset] is at or past its end or [n]
+      is not positive: a positional read of a file {!with_regular} opened, which
+      moves no file position.
+
+      @raise Invalid_argument if [offset] is negative.
+      @raise Eio.Io when the read fails. *)
+
+  val read :
+    max_bytes:int -> _ Eio.Path.t -> (string option, error) Stdlib.result
+  (** [read ~max_bytes path] is the bytes of the file at [path], opened as
+      {!with_regular} opens it and read as {!run} reads it: [None] when nothing
+      stands at [path], [`Invalid why] when {!with_regular} refuses what stands
+      there, in its words, and [`Too_large] past [max_bytes] bytes.
+
+      @raise Invalid_argument if [max_bytes] is negative or [max_int].
+      @raise Eio.Io when the stat, the open or the read fails otherwise. *)
 end
 
 (** Helpers over standard {!Eio.Path} values. The lexical arithmetic on the
@@ -125,24 +146,110 @@ module Path : sig
 
       @raise Invalid_argument if [max_fibers] is not positive. *)
 
+  val stats : ?max_fibers:int -> _ Eio.Path.t -> (string * Eio.File.Stat.t) list
+  (** [stats path] is the native path and the stat of [path] and each of its
+      descendants, as {!iter} reaches them, in no fixed order: one
+      [Eio.Path.stat ~follow:false] each, a symbolic link never followed.
+
+      @raise Eio.Io as {!iter} does. *)
+
+  val head : _ Eio.Path.t -> int -> string
+  (** [head file n] is the first [n] bytes of [file], all of it when it holds
+      fewer, and [""] when [n] is not positive: a file of any size is read only
+      as far as [n].
+
+      @raise Eio.Io when [file] cannot be opened or read. *)
+
   val entries : _ Eio.Path.t -> string list
   (** [entries dir] is the names in the directory [dir], none where nothing
       stands at [dir].
 
       @raise Eio.Io when [dir] cannot be read for any other reason. *)
 
-  val remove_empty : 'a Eio.Path.t list -> (unit, 'a Eio.Path.t * exn) result
-  (** [remove_empty dirs] removes each directory of [dirs], in order, while it
-      is empty, as Git's files backend removes the directories a deleted ref
-      leaves (refs/files-backend.c, [try_remove_empty_parents]): the first that
-      holds anything, or is gone, ends it. It is [Error (d, e)] for the first
-      [d] whose removal failed for any other reason, [e] the {!Eio.Io} it
-      raised; [d] and the directories after it stay. *)
+  val stat_opt : follow:bool -> _ Eio.Path.t -> Eio.File.Stat.t option
+  (** [stat_opt ~follow path] is the stat of [path], {!Eio.Path.stat}'s, a
+      symbolic link followed when [follow] is [true]; none where nothing stands
+      at [path], a dangling link followed among them.
+
+      @raise Eio.Io when [path] cannot be read for any other reason. *)
+
+  val stats_of :
+    follow:bool ->
+    _ Eio.Path.t ->
+    string list ->
+    (string * Eio.File.Stat.t) list
+  (** [stats_of ~follow dir names] is each of [names], an entry of [dir], with
+      its {!stat_opt}, in the order of [names]: one that nothing stands at, gone
+      since [dir] was listed, is left out.
+
+      @raise Invalid_argument
+        before any stat when a name is [""], ["."], [".."] or holds a [/], so no
+        stat reaches outside [dir].
+      @raise Eio.Io when an entry cannot be read for any other reason. *)
+
+  val load_each : _ Eio.Path.t -> string list -> (string * string) list
+  (** [load_each dir files] is each of [files], a path relative to [dir], with
+      its text ({!Eio.Path.load}), in the order of [files]: one that nothing
+      stands at is left out.
+
+      @raise Invalid_argument
+        before any file is read when a [file] has a segment that is [""], ["."]
+        or [".."], an absolute one among them, so no read reaches outside [dir].
+      @raise Eio.Io
+        when a file cannot be read for any other reason, naming it; no file
+        after it is read. *)
+
+  val unlink_each : _ Eio.Path.t -> string list -> unit
+  (** [unlink_each dir files] removes each of [files], a path relative to [dir],
+      in the order of [files] ({!Eio.Path.unlink}): one that nothing stands at
+      is as removed, and the directories that hold them stay.
+
+      @raise Invalid_argument
+        before any file is removed when a [file] has a segment that is [""],
+        ["."] or [".."], an absolute one among them, so no unlink reaches
+        outside [dir].
+      @raise Eio.Io
+        when a file cannot be removed for any other reason, naming it; the files
+        after it stand. *)
+
+  val entry_kinds : _ Eio.Path.t -> (string * Eio.File.Stat.kind) list
+  (** [entry_kinds dir] is each of {!entries} with its kind, a symbolic link's
+      own, sorted by name: the kind the listing gives (getdirentries(2)'s
+      [d_type]), so a directory of [n] entries costs its listing and no stat,
+      and {!stat_opt}'s for an entry the filesystem lists as [`Unknown], left
+      out when it is gone since. None where nothing stands at [dir].
+
+      @raise Eio.Io
+        when [dir] or such an entry cannot be read for any other reason. *)
+
+  val remove_empty :
+    levels:int -> 'a Eio.Path.t -> (unit, 'a Eio.Path.t * exn) result
+  (** [remove_empty ~levels dir] removes [dir] and the directories above it,
+      [levels] in all, nearest first, while each is empty, as Git's files
+      backend removes the directories a deleted ref leaves
+      (refs/files-backend.c, [try_remove_empty_parents]): the first that holds
+      anything, or is gone, ends it, and so does the root. It is [Error (d, e)]
+      for the first [d] whose removal failed for any other reason, [e] the
+      {!Eio.Io} it raised; [d] and the directories above it stay. A [levels] of
+      [0] or less removes nothing. *)
+
+  val save_each :
+    create:Eio.Fs.create -> _ Eio.Path.t -> (string * string) list -> unit
+  (** [save_each ~create dir files] saves each [(file, text)] of [files], in
+      order, as the file [file] of [dir], as {!Eio.Path.save} [~create] does.
+
+      @raise Invalid_argument
+        before any file is saved when a [file] is [""], ["."], [".."] or holds a
+        [/], so no file reaches outside [dir].
+      @raise Eio.Io when a save fails; the files saved before it stay. *)
 
   val name : _ Eio.Path.t -> string
   (** [name path] is what [path] is called outside the program: its native
       spelling when the capability has one, and the rendering {!Eio.Path.pp}
       gives it when not. *)
+
+  val pp_name : _ Eio.Path.t Fmt.t
+  (** [pp_name] formats a path as {!name} spells it. *)
 
   val links : _ Eio.Path.t -> string -> (string * string) list option
   (** [links dir rel] is each symbolic link at or below [rel] in [dir], named by
