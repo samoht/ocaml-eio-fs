@@ -41,6 +41,9 @@ module Fault = struct
             following open see a symlink, so a builder that reads the same
             pathname twice reads what was swapped in. Only meaningful in a
             scripted schedule. *)
+    | Stat_unlinked
+        (** Answer a stat with no link: the lookup's file lost its name to a
+            rename before the stat read its attributes. Scripted only. *)
 
   let equal a b =
     match (a, b) with
@@ -55,6 +58,7 @@ module Fault = struct
     | Stat_error x, Stat_error y ->
         x = y
     | Swap_symlink x, Swap_symlink y -> String.equal x y
+    | Stat_unlinked, Stat_unlinked -> true
     | _ -> false
 
   let pp ppf = function
@@ -67,6 +71,7 @@ module Fault = struct
     | Open_error c -> Fmt.pf ppf "open-error(%s)" (code_name c)
     | Stat_error c -> Fmt.pf ppf "stat-error(%s)" (code_name c)
     | Swap_symlink t -> Fmt.pf ppf "swap-symlink(%s)" t
+    | Stat_unlinked -> Fmt.string ppf "stat-unlinked"
 end
 
 module Op = struct
@@ -328,6 +333,7 @@ let do_sync sched path (base : Eio.File.rw_ty r) =
 let do_stat sched path (base : Eio.File.ro_ty r) =
   match Schedule.next sched (Op.stat path) with
   | Some (Fault.Stat_error c) -> raise_io c path
+  | Some Fault.Stat_unlinked -> { (Eio.File.stat base) with nlink = 0L }
   | _ -> Eio.File.stat base
 
 (* One record backs both wrappers. [ro] is always present (reads work on either
@@ -473,7 +479,9 @@ module Dir_impl = struct
     let (Base_dir ((module B), bv)) = t.boxed in
     let result = B.stat bv ~follow path in
     swap_after t.boxed fault path;
-    result
+    match fault with
+    | Some Fault.Stat_unlinked -> { result with nlink = 0L }
+    | _ -> result
 
   let mkdir t ~perm path =
     let (Base_dir ((module B), bv)) = t.boxed in

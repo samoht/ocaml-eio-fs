@@ -20,6 +20,7 @@
 ### Fixed
 
 - `Eio_fs_unix.extents` steps past bytes with no device address, such as an XFS hole reported as data or a delayed extent, rather than ending its answer there (#30)
+- `Eio_fs.Nofollow` reads a file whose name a rename replaced during its path stat, rather than refusing a file of no link (#38)
 
 ## 0.2.0 (23/11/2026)
 

@@ -56,10 +56,12 @@ module Nofollow : sig
     ('a, string) Stdlib.result
   (** [with_regular path f] is [f file stat], [file] the file at [path] opened
       as [Eio.Path.open_in ~follow:false] does and [stat] its validated
-      descriptor stat, when [path] is a regular file of one link before opening
-      and the opened regular file has at most one link. An opened descriptor
-      remains readable when its last name is removed or replaced. Otherwise it
-      is [Error] saying what it is, [a symbolic link, not a regular file] or
+      descriptor stat, when [path] is a regular file of at most one link before
+      opening and the opened regular file has at most one link. A file of no
+      link is one whose last name a rename replaced: the stat of a path answers
+      it when the rename lands between its lookup and its read of the
+      attributes, and an opened descriptor remains readable. Otherwise it is
+      [Error] saying what it is, [a symbolic link, not a regular file] or
       [a file of 2 links], and [f] is not called: the check before the open
       refuses what an open or a read could wait on for ever, a FIFO, or read
       without end, a device.

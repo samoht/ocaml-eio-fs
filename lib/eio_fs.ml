@@ -78,23 +78,24 @@ module Nofollow = struct
     run ~max_bytes ~validate ~stat:(Eio.File.stat file)
       ~read:(Eio.Flow.single_read file)
 
-  let refused ~opened (s : Eio.File.Stat.t) =
+  (* No link is a file whose last name a rename replaced: under an open
+     descriptor, or between a path stat's lookup and its read of the
+     attributes. *)
+  let refused (s : Eio.File.Stat.t) =
     match s.kind with
-    | `Regular_file when s.nlink = 1L || (opened && s.nlink = 0L) -> None
+    | `Regular_file when s.nlink <= 1L -> None
     | `Regular_file -> Fmt.kstr Option.some "a file of %Ld links" s.nlink
     | kind ->
         Fmt.kstr Option.some "a %a, not a regular file" Eio.File.Stat.pp_kind
           kind
 
   let with_regular path f =
-    match refused ~opened:false (Eio.Path.stat ~follow:false path) with
+    match refused (Eio.Path.stat ~follow:false path) with
     | Some why -> Error why
     | None -> (
         Eio.Path.with_open_in ~follow:false path @@ fun file ->
         let s = Eio.File.stat file in
-        match refused ~opened:true s with
-        | Some why -> Error why
-        | None -> Ok (f file s))
+        match refused s with Some why -> Error why | None -> Ok (f file s))
 
   let read_at file ~offset n =
     if offset < 0 then invalid_arg "Eio_fs.Nofollow.read_at: negative offset";

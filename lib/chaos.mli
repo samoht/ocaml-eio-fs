@@ -27,8 +27,8 @@ module Fault : sig
     | `Open_error
     | `Stat_error
     | `Swap ]
-  (** The family a fault belongs to. [`Swap] is scripted-only, so a seeded
-      schedule never generates it. *)
+  (** The family a fault belongs to. [`Swap], a name replaced under the
+      operation, is scripted-only, so a seeded schedule never generates it. *)
 
   type t =
     | Short_read of int
@@ -51,6 +51,11 @@ module Fault : sig
             the stat sees the original file while the following open resolves to
             the symlink; on an open, the caller keeps its handle while the path
             afterwards answers about the target. *)
+    | Stat_unlinked
+        (** Answer a stat with no link, as a stat of a path answers when another
+            process renames a file over that path between the stat's lookup and
+            its read of the attributes (APFS and XFS both do). Only a stat takes
+            it, and only from a scripted schedule. *)
 
   val equal : t -> t -> bool
   (** [equal a b] is [true] when [a] and [b] are the same fault. *)
