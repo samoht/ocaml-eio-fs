@@ -275,6 +275,16 @@ val extents :
     @raise Unix.Unix_error
       as the platform call, and [ENOSYS] on a platform that has neither. *)
 
+val held_dir : sw:Eio.Switch.t -> _ Eio.Path.t -> Eio_unix.Fd.t
+(** [held_dir ~sw dir] is a descriptor on the directory [dir], resolved once
+    beneath [dir]'s capability and held open until [sw] ends: it names that
+    directory whatever path names it afterwards, as a working directory a child
+    is to start in.
+
+    @raise Eio.Io if [dir] cannot be opened.
+    @raise Invalid_argument
+      if [dir]'s backend holds no descriptor for the directory. *)
+
 val sync_dir : _ Eio.Path.t -> unit
 (** [sync_dir dir] makes [dir]'s entries durable: the barrier a commit protocol
     issues after renaming a file into place. A backend that registers a
@@ -319,6 +329,29 @@ val range_holder : Unix.file_descr -> at:int -> len:int -> int option option
     from byte [at] (fcntl [F_GETLK]), [Some None] where one is held and the
     kernel names no process, and [None] where none is. This process's own locks
     never count. *)
+
+(** A process's presence in a file, published for as long as it stands.
+
+    Process [PID] is present in a file while it holds a shared record lock on
+    the file's byte [PID] (fcntl [F_SETLK]), which the kernel lets go with the
+    process, so a present process that dies is present no more; another process
+    looks at it with [F_GETLK], taking no lock. Holds nest: the first takes the
+    lock and the last to end lets it go. The process keeps one descriptor on the
+    file for its life, as closing any descriptor on the file would drop its
+    locks there. *)
+module Presence : sig
+  val hold : sw:Eio.Switch.t -> _ Eio.Path.t -> unit
+  (** [hold ~sw file] makes this process present in [file] until [sw] ends,
+      [file] made with mode [0o644] where it is missing. A file this process can
+      neither make nor open, or whose lock the kernel refuses, publishes
+      nothing: the process reads as absent. *)
+
+  val held : _ Eio.Path.t -> int -> bool
+  (** [held file pid] is whether process [pid] is present in [file] now: this
+      process by its count of holds, as [F_GETLK] names none of its own locks,
+      and another by the lock on its byte. [false] where [file] can be neither
+      made nor opened, or its lock cannot be looked at. *)
+end
 
 val exclusive_rename : Eio_fs_sync.Rename.t
 (** [exclusive_rename] is the POSIX backend for atomic no-replace publication.
