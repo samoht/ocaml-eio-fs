@@ -10,6 +10,7 @@
 #endif
 
 #include <caml/alloc.h>
+#include <caml/bigarray.h>
 #include <caml/fail.h>
 #include <caml/memory.h>
 #include <caml/mlvalues.h>
@@ -1397,6 +1398,29 @@ static int inline_kind(mode_t mode)
   }
 }
 
+/* [st] into [buf_v], field by field as Eio_fs_unix.Inline reads them. */
+static void inline_stat_fields(const struct stat *st, value buf_v)
+{
+#if defined(__APPLE__)
+  struct timespec at = st->st_atimespec, mt = st->st_mtimespec,
+                  ct = st->st_ctimespec;
+#else
+  struct timespec at = st->st_atim, mt = st->st_mtim, ct = st->st_ctim;
+#endif
+  int64_t fields[INLINE_STAT_FIELDS] = {
+      (int64_t)st->st_dev,    (int64_t)st->st_ino,
+      (int64_t)inline_kind(st->st_mode),
+      (int64_t)(st->st_mode & ~S_IFMT),
+      (int64_t)st->st_nlink,  (int64_t)st->st_uid,
+      (int64_t)st->st_gid,    (int64_t)st->st_rdev,
+      (int64_t)st->st_size,   (int64_t)st->st_blksize,
+      (int64_t)st->st_blocks, (int64_t)at.tv_sec,
+      (int64_t)at.tv_nsec,    (int64_t)mt.tv_sec,
+      (int64_t)mt.tv_nsec,    (int64_t)ct.tv_sec,
+      (int64_t)ct.tv_nsec};
+  memcpy(Bytes_val(buf_v), fields, sizeof fields);
+}
+
 CAMLprim value caml_eio_fs_inline_fstatat(value path_v, value follow_v,
                                           value buf_v)
 {
@@ -1415,25 +1439,69 @@ CAMLprim value caml_eio_fs_inline_fstatat(value path_v, value follow_v,
   caml_stat_free(path);
   if (r == -1)
     caml_unix_error(saved_errno, "fstatat", path_v);
-#if defined(__APPLE__)
-  struct timespec at = st.st_atimespec, mt = st.st_mtimespec,
-                  ct = st.st_ctimespec;
-#else
-  struct timespec at = st.st_atim, mt = st.st_mtim, ct = st.st_ctim;
-#endif
-  int64_t fields[INLINE_STAT_FIELDS] = {
-      (int64_t)st.st_dev,    (int64_t)st.st_ino,
-      (int64_t)inline_kind(st.st_mode),
-      (int64_t)(st.st_mode & ~S_IFMT),
-      (int64_t)st.st_nlink,  (int64_t)st.st_uid,
-      (int64_t)st.st_gid,    (int64_t)st.st_rdev,
-      (int64_t)st.st_size,   (int64_t)st.st_blksize,
-      (int64_t)st.st_blocks, (int64_t)at.tv_sec,
-      (int64_t)at.tv_nsec,   (int64_t)mt.tv_sec,
-      (int64_t)mt.tv_nsec,   (int64_t)ct.tv_sec,
-      (int64_t)ct.tv_nsec};
-  memcpy(Bytes_val(buf_v), fields, sizeof fields);
+  inline_stat_fields(&st, buf_v);
   CAMLreturn(Val_unit);
+}
+
+CAMLprim value caml_eio_fs_inline_fstat(value fd_v, value buf_v)
+{
+  CAMLparam2(fd_v, buf_v);
+  struct stat st;
+  int r, saved_errno;
+  if (caml_string_length(buf_v) < INLINE_STAT_FIELDS * sizeof(int64_t))
+    caml_invalid_argument("Eio_fs_unix.Inline.fs: short stat buffer");
+  caml_release_runtime_system();
+  r = fstat(Int_val(fd_v), &st);
+  saved_errno = errno;
+  caml_acquire_runtime_system();
+  if (r == -1)
+    caml_unix_error(saved_errno, "fstat", Nothing);
+  inline_stat_fields(&st, buf_v);
+  CAMLreturn(Val_unit);
+}
+
+/* A read or a write of [len_v] bytes of the bigarray [ba_v] from [pos_v],
+   at the descriptor's offset when [off_v] is negative and at [off_v]
+   otherwise, retried on EINTR: the bytes move between the descriptor and the
+   caller's buffer with no copy. The bigarray's data lies outside the heap, so
+   the runtime is released during the call. */
+static value inline_io(value fd_v, value off_v, value ba_v, value pos_v,
+                       value len_v, int out)
+{
+  CAMLparam5(fd_v, off_v, ba_v, pos_v, len_v);
+  char *p = (char *)Caml_ba_data_val(ba_v) + Long_val(pos_v);
+  int fd = Int_val(fd_v);
+  off_t off = (off_t)Long_val(off_v);
+  size_t len = Long_val(len_v);
+  ssize_t n;
+  int saved_errno;
+  do {
+    caml_release_runtime_system();
+    if (out)
+      n = off < 0 ? write(fd, p, len) : pwrite(fd, p, len, off);
+    else
+      n = off < 0 ? read(fd, p, len) : pread(fd, p, len, off);
+    saved_errno = errno;
+    caml_acquire_runtime_system();
+  } while (n == -1 && saved_errno == EINTR);
+  if (n == -1)
+    caml_unix_error(saved_errno,
+                    out ? (off < 0 ? "write" : "pwrite")
+                          : (off < 0 ? "read" : "pread"),
+                    Nothing);
+  CAMLreturn(Val_long(n));
+}
+
+CAMLprim value caml_eio_fs_inline_read(value fd_v, value off_v, value ba_v,
+                                       value pos_v, value len_v)
+{
+  return inline_io(fd_v, off_v, ba_v, pos_v, len_v, 0);
+}
+
+CAMLprim value caml_eio_fs_inline_write(value fd_v, value off_v, value ba_v,
+                                        value pos_v, value len_v)
+{
+  return inline_io(fd_v, off_v, ba_v, pos_v, len_v, 1);
 }
 
 /* The bits of [flags_v], as Eio_fs_unix.Inline.fs sets them. */

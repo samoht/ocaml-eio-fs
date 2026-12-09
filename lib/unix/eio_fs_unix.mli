@@ -773,7 +773,15 @@ module Inline : sig
       their system calls on the calling thread, where Eio_posix hands each to a
       system thread and back: a hand-off costs ten to forty microseconds of CPU,
       the call a few. A link name ending in a slash keeps the root's resolution.
-      A file it opens is the root's own kind of file, and every other operation,
+      A file it opens to read makes its reads, positioned reads, [fstat], seeks
+      and close on the calling thread too, and carries its descriptor
+      ({!Eio_unix.Resource.fd_opt}): a backend's own file yields at each read,
+      and on io_uring a read of a file such as procfs's, which cannot be read
+      without blocking, is punted to a kernel worker. Its writes are answered as
+      write(2) answers one on a descriptor opened to read, and its sync, which
+      waits on the device, is made on a system thread, as a backend's file of
+      either kind answers them. A FIFO it opens to read is the root's. A file it
+      opens to write is the root's own kind of file, and every other operation,
       a directory opened from it included, is the root's. An error is the root's
       in what it says: the operation, the path, the kind of error and its errno;
       the system call it names is the one made here, which may not be the

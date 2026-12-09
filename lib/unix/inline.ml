@@ -16,6 +16,17 @@ external openat : string -> int -> int -> Unix.file_descr
 external readdir : Unix.dir_handle -> Eio.File.Stat.kind * string
   = "caml_eio_fs_inline_readdir"
 
+external fstat : Unix.file_descr -> bytes -> unit = "caml_eio_fs_inline_fstat"
+
+(* A read or a write between the descriptor and a bigarray, at the
+   descriptor's offset when the offset given is negative. *)
+external read_ba : Unix.file_descr -> int -> Cstruct.buffer -> int -> int -> int
+  = "caml_eio_fs_inline_read"
+
+external write_ba :
+  Unix.file_descr -> int -> Cstruct.buffer -> int -> int -> int
+  = "caml_eio_fs_inline_write"
+
 let kind = function
   | 1 -> `Fifo
   | 2 -> `Character_special
@@ -26,11 +37,11 @@ let kind = function
   | 7 -> `Socket
   | _ -> `Unknown
 
-(* The stat caml_eio_fs_inline_fstatat writes, field by field as a backend's
-   own stat of the same file reads. *)
-let stat_path ~follow path =
+(* The stat caml_eio_fs_inline_fstatat and caml_eio_fs_inline_fstat write,
+   field by field as a backend's own stat of the same file reads. *)
+let stat_of stat =
   let buf = Bytes.create (17 * 8) in
-  eio_unix_errors (fun () -> fstatat path follow buf);
+  eio_unix_errors (fun () -> stat buf);
   let field i = Bytes.get_int64_ne buf (i * 8) in
   let int i = Int64.to_int (field i) in
   Eio.File.Stat.
@@ -50,6 +61,81 @@ let stat_path ~follow path =
       mtime = float_of_time (field 13) (int 14);
       ctime = float_of_time (field 15) (int 16);
     }
+
+let stat_path ~follow path = stat_of (fstatat path follow)
+
+(* A file opened to read, whose reads, positioned reads, status, seeks and
+   close are calls on the calling thread: a backend's own file hands its reads
+   to a system thread or to io_uring, which on procfs punts each to a kernel
+   worker, and yields at each. As a backend builds each descriptor from one
+   read-write implementation, a write is answered as write(2) answers one on a
+   descriptor opened to read, and a sync, which waits on the device, is made on
+   a system thread. *)
+module File = struct
+  type t = Eio_unix.Fd.t
+
+  let use t name f = eio_unix_errors (fun () -> Eio_unix.Fd.use_exn name t f)
+
+  (* A call moves at most 65536 bytes, as caml_eio_fs_pread does, from the
+     first buffer that is not empty, as a backend's readv returns. *)
+  let chunk bufs =
+    Option.map
+      (fun (b : Cstruct.t) -> (b, min b.len 65536))
+      (List.find_opt (fun (b : Cstruct.t) -> b.len > 0) bufs)
+
+  let io t name call ~off bufs =
+    match chunk bufs with
+    | None -> 0
+    | Some (buf, len) ->
+        use t name (fun fd -> call fd off buf.Cstruct.buffer buf.off len)
+
+  let at file_offset =
+    let off = Optint.Int63.to_int file_offset in
+    if off < 0 then invalid_arg "Eio_fs_unix.Inline.fs: a negative offset";
+    off
+
+  let read t name ~off bufs =
+    match io t name read_ba ~off bufs with 0 -> raise End_of_file | n -> n
+
+  let single_read t buf = read t "read" ~off:(-1) [ buf ]
+  let read_methods = []
+  let pread t ~file_offset bufs = read t "pread" ~off:(at file_offset) bufs
+  let single_write t bufs = io t "write" write_ba ~off:(-1) bufs
+
+  let pwrite t ~file_offset bufs =
+    io t "pwrite" write_ba ~off:(at file_offset) bufs
+
+  let copy t ~src = Eio.Flow.Pi.simple_copy ~single_write t ~src
+  let stat t = use t "fstat" (fun fd -> stat_of (fstat fd))
+
+  let seek t off whence =
+    let whence =
+      match whence with
+      | `Set -> Unix.SEEK_SET
+      | `Cur -> Unix.SEEK_CUR
+      | `End -> Unix.SEEK_END
+    in
+    use t "lseek" (fun fd ->
+        Optint.Int63.of_int64
+          (Unix.LargeFile.lseek fd (Optint.Int63.to_int64 off) whence))
+
+  let off_thread t name f =
+    use t name (fun fd ->
+        Eio_unix.run_in_systhread ~label:name (fun () -> f fd))
+
+  let sync t = off_thread t "fsync" Unix.fsync
+
+  let truncate t len =
+    off_thread t "ftruncate" (fun fd ->
+        Unix.LargeFile.ftruncate fd (Optint.Int63.to_int64 len))
+
+  let close = Eio_unix.Fd.close
+end
+
+let file_handler =
+  Eio.Resource.handler
+    (Eio.Resource.H (Eio_unix.Resource.T, Fun.id)
+    :: Eio.Resource.bindings (Eio.File.Pi.rw (module File)))
 
 (* The bits caml_eio_fs_inline_openat reads. *)
 let flags ~write ~append ~follow (create : Eio.Fs.create) =
@@ -91,8 +177,8 @@ module Make (B : Eio.Fs.Pi.DIR) = struct
         Unix.close fd;
         B.open_in t ~sw ~follow path
     | _ ->
-        (Eio_unix.File.import_ro ~sw ~close_unix:true fd
-          :> Eio.File.ro_ty Eio.Resource.t)
+        let fd = Eio_unix.Fd.of_unix ~sw ~blocking:true ~close_unix:true fd in
+        (Eio.Resource.T (fd, file_handler) :> Eio.File.ro_ty Eio.Resource.t)
     | exception e ->
         Unix.close fd;
         raise e
