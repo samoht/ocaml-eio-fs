@@ -4,6 +4,10 @@
 
 - eio-fs is one library: the in-memory filesystem is `Eio_fs.Fs`, fault injection `Eio_fs.Chaos`, and `eio-fs.sync` and `eio-fs.path` are public. `eio-fs.mem`, `eio-fs.chaos`, `Eio_fs.Tree` and `Eio_fs.Sync` are removed and `Eio_fs.Nofollow` and `Eio_fs.Path` change shape; code on them moves to `Eio_fs.Fs`, `Eio_fs.Chaos` and `Eio_fs_sync`. Windows is no longer built (#29)
 
+### Added
+
+- `Eio_fs_unix.Batch`, with `lstats` swept in overlapping hops, `remove` and `with_directory` (#31)
+
 ### Fixed
 
 - `Eio_fs_unix.extents` steps past bytes with no device address, such as an XFS hole reported as data or a delayed extent, rather than ending its answer there (#30)

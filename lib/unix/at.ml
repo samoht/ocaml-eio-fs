@@ -85,3 +85,8 @@ let eio_unix_errors fn =
   | value -> value
   | exception Unix.Unix_error (code, operation, argument) ->
       raise (Eio_unix.Err.v code operation argument)
+
+let rec unwrapped_dir dir =
+  match Eio_fs.Chaos.base_dir dir with
+  | Some base -> unwrapped_dir base
+  | None -> dir
