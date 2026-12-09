@@ -146,12 +146,88 @@ let space path =
   let s = statvfs path in
   { free = Int64.mul s.available_blocks s.block_size; used = volume_used path }
 
-external clone_tree_native : string -> string -> bool = "caml_eio_fs_clone_tree"
+external clone_native : string -> string -> bool = "caml_eio_fs_clone_tree"
 
 let clone_tree src dst =
   let src = Eio.Path.native_exn src and dst = Eio.Path.native_exn dst in
   Eio_unix.run_in_systhread ~label:"eio-fs-clone-tree" @@ fun () ->
-  clone_tree_native src dst
+  clone_native src dst
+
+(* A clone, else a hard link; a [dst] there already replaced by a
+   rename. *)
+let place src dst =
+  let put dst = if not (clone_native src dst) then Unix.link src dst in
+  match put dst with
+  | () -> ()
+  | exception Unix.Unix_error (Unix.EEXIST, _, _) ->
+      let tmp = dst ^ ".clone" in
+      (try Unix.unlink tmp with Unix.Unix_error (Unix.ENOENT, _, _) -> ());
+      put tmp;
+      Unix.rename tmp dst
+
+let rec mkdir_p d =
+  match Unix.mkdir d 0o755 with
+  | () -> ()
+  | exception Unix.Unix_error (Unix.EEXIST, _, _) -> ()
+  | exception Unix.Unix_error (Unix.ENOENT, _, _) ->
+      mkdir_p (Filename.dirname d);
+      mkdir_p d
+
+let clone_files pairs =
+  let pairs =
+    List.map
+      (fun (src, dst) -> (Eio.Path.native_exn src, Eio.Path.native_exn dst))
+      pairs
+  in
+  let dirs = Hashtbl.create 64 in
+  List.iter
+    (fun (_, dst) -> Hashtbl.replace dirs (Filename.dirname dst) ())
+    pairs;
+  Eio_unix.run_in_systhread ~label:"eio-fs-clone-files" @@ fun () ->
+  Hashtbl.iter (fun d () -> mkdir_p d) dirs;
+  List.iter (fun (src, dst) -> place src dst) pairs
+
+(* [f] of a descriptor on [path] opened to read, closed after. *)
+let with_fd path f =
+  let fd = Unix.openfile path [ Unix.O_RDONLY; Unix.O_CLOEXEC ] 0 in
+  Fun.protect ~finally:(fun () -> Unix.close fd) (fun () -> f fd)
+
+(* Each file's data pushed to the device, then the device's cache flushed
+   once: on Darwin a full sync of each costs a flush of the whole cache. *)
+let durable paths =
+  List.iter (fun p -> with_fd p (fun fd -> retry_eintr Unix.fsync fd)) paths;
+  match paths with [] -> () | p :: _ -> with_fd p full_fsync
+
+let publish_files moves =
+  let moves =
+    List.map
+      (fun (tmp, dst) -> (Eio.Path.native_exn tmp, Eio.Path.native_exn dst))
+      moves
+  in
+  let dirs = Hashtbl.create 64 in
+  List.iter
+    (fun (_, dst) -> Hashtbl.replace dirs (Filename.dirname dst) ())
+    moves;
+  Eio_unix.run_in_systhread ~label:"eio-fs-publish-files" @@ fun () ->
+  durable (List.map fst moves);
+  Hashtbl.iter (fun d () -> mkdir_p d) dirs;
+  List.iter (fun (tmp, dst) -> Unix.rename tmp dst) moves;
+  (* each directory, and the one above that holds its name *)
+  let synced = Hashtbl.copy dirs in
+  Hashtbl.iter (fun d () -> Hashtbl.replace synced (Filename.dirname d) ()) dirs;
+  durable (Hashtbl.fold (fun d () acc -> d :: acc) synced [])
+
+let remove_files paths =
+  let paths = List.map Eio.Path.native_exn paths in
+  Eio_unix.run_in_systhread ~label:"eio-fs-remove-files" @@ fun () ->
+  let dirs = Hashtbl.create 64 in
+  List.iter
+    (fun p ->
+      match Unix.unlink p with
+      | () -> Hashtbl.replace dirs (Filename.dirname p) ()
+      | exception Unix.Unix_error (Unix.ENOENT, _, _) -> ())
+    paths;
+  durable (Hashtbl.fold (fun d () acc -> d :: acc) dirs [])
 
 let clone_trees src dst names =
   let undo =
