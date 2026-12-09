@@ -206,6 +206,23 @@ let test_with_regular_open_snapshot () =
     "path contains the replacement" "replacement"
     (Eio.Path.load (dir / "one"))
 
+(* A stat of a path answers no link when a rename lands between its lookup and
+   its read of the attributes: 134 of 6,000 stats of a path renamed over in a
+   loop on APFS, and the follow of a worker's reading on XFS ended on it every
+   few minutes. The name still holds a file of one link, so the read goes on:
+   the first operation, the stat before the open, answers no link. *)
+let test_with_regular_path_replaced () =
+  with_real_dir @@ fun dir ->
+  Eio.Path.save ~create:(`Exclusive 0o600) (dir / "one") "replacement";
+  let schedule =
+    Chaos.Schedule.scripted [ { trigger = Nth_op 1; fault = Stat_unlinked } ]
+  in
+  let wrapped = Chaos.wrap schedule dir in
+  Alcotest.(check (result string string))
+    "the file the name holds once opened" (Ok "replacement")
+    (Eio_fs.Nofollow.with_regular (wrapped / "one") (fun file _ ->
+         Eio.Flow.read_all file))
+
 (* [read_at] reads the bytes at an offset, fewer at the file's end and none
    past it, and moves no position: the same read twice answers the same
    bytes. An implementation that reads from the descriptor's position, or
@@ -374,6 +391,8 @@ let suite =
         test_with_regular;
       Alcotest.test_case "reads an opened snapshot after replacement" `Quick
         test_with_regular_open_snapshot;
+      Alcotest.test_case "reads a file whose name was replaced in its stat"
+        `Quick test_with_regular_path_replaced;
       Alcotest.test_case "reads at an offset" `Quick test_read_at;
       Alcotest.test_case "reads a regular file whole, none when missing" `Quick
         test_read;
