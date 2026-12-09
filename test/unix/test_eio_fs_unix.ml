@@ -713,30 +713,44 @@ let test_extents_report_the_physical_map () =
        0L es
       : int64)
 
-let test_extents_stop_at_a_hole () =
+(* lseek(2) leaves a filesystem free to call a hole data, and XFS does so over
+   a copy-on-write preallocation whose pages are cached, so a range the hole
+   map calls data can hold a hole. An answer that ended there would leave its
+   caller no way past it. *)
+let test_extents_step_past_a_hole () =
   with_sparse_file @@ fun _env fd ~size ->
-  (* Inside the hole nothing is allocated, so there is nothing to say. An empty
-     answer is what ends a caller's walk, and it is the only thing that does:
-     the Darwin call SUCCEEDS over a hole and reports a device offset of -1
-     with the hole's own length, so a binding that reads the length alone
-     counts holes as physical pieces. *)
+  (* Inside the hole nothing is allocated, so there is nothing to say: the
+     Darwin call SUCCEEDS over a hole and reports a device offset of -1 with
+     the hole's own length, so a binding that reads the length alone counts
+     holes as physical pieces. *)
   let start = hole_start fd ~size in
   let es = Eio_fs_unix.extents fd ~offset:start ~length:4096L ~max:16 in
   Alcotest.(check int) "no extents inside a hole" 0 (List.length es);
-  (* And a walk that starts before the hole stops AT it rather than crossing
-     it: every extent it reports lies wholly in the data before the hole. *)
+  (* A range that spans the hole is answered on both sides of it, and nothing
+     it reports lies in the hole. *)
+  let next = some "seek_data in the hole" (Eio_fs_unix.seek_data fd start) in
   let es = Eio_fs_unix.extents fd ~offset:0L ~length:size ~max:64 in
-  Alcotest.(check bool)
-    "the walk reported the data before the hole" true (es <> []);
+  let before, after =
+    List.partition
+      (fun (e : Eio_fs_unix.extent) ->
+        Int64.compare (Int64.add e.logical e.length) start <= 0)
+      es
+  in
+  Alcotest.(check bool) "the data before the hole is placed" true (before <> []);
+  Alcotest.(check bool) "the data after the hole is placed" true (after <> []);
   List.iter
     (fun (e : Eio_fs_unix.extent) ->
       Alcotest.(check bool)
-        "no extent crosses or follows the hole" true
-        (Int64.compare (Int64.add e.logical e.length) start <= 0);
+        "nothing after the hole's start lies in it" true
+        (Int64.compare e.logical next >= 0);
       Alcotest.(check bool)
         "every extent has a device address" true
         (Int64.compare e.physical 0L >= 0))
-    es
+    after;
+  let last = List.nth es (List.length es - 1) in
+  Alcotest.(check int64)
+    "the answer reaches the end of the file" size
+    (Int64.add last.logical last.length)
 
 let test_extents_honour_max () =
   with_sparse_file @@ fun _env fd ~size ->
@@ -1436,8 +1450,8 @@ let suite =
         test_seek_data_and_hole_walk_the_file;
       Alcotest.test_case "extents report the physical map" `Quick
         test_extents_report_the_physical_map;
-      Alcotest.test_case "extents stop at a hole" `Quick
-        test_extents_stop_at_a_hole;
+      Alcotest.test_case "extents step past a hole" `Quick
+        test_extents_step_past_a_hole;
       Alcotest.test_case "extents honour max" `Quick test_extents_honour_max;
       Alcotest.test_case "extents refuse a batch they cannot hold" `Quick
         test_extents_refuse_a_batch_they_cannot_hold;
