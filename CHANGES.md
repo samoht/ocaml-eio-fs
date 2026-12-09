@@ -1,3 +1,9 @@
+## unreleased
+
+### Breaking
+
+- eio-fs is one library: the in-memory filesystem is `Eio_fs.Fs`, fault injection `Eio_fs.Chaos`, and `eio-fs.sync` and `eio-fs.path` are public. `eio-fs.mem`, `eio-fs.chaos`, `Eio_fs.Tree` and `Eio_fs.Sync` are removed and `Eio_fs.Nofollow` and `Eio_fs.Path` change shape; code on them moves to `Eio_fs.Fs`, `Eio_fs.Chaos` and `Eio_fs_sync`. Windows is no longer built (#29)
+
 ## 0.2.0 (23/11/2026)
 
 ### Added

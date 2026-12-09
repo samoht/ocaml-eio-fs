@@ -1,5 +1,4 @@
-(** Tests for the locks of {!Eio_fs_unix} over a lock file. *)
+(** Tests for advisory locks and leases. *)
 
 val suite : string * unit Alcotest.test_case list
-(** [suite] tests [with_lock], probes, held locks, waits, the lock file's checks
-    and sections. *)
+(** [suite] is the lock and lease cases. *)

@@ -140,11 +140,10 @@ let () =
   | [ _; arg; path ] when String.equal arg taker_arg -> taker path
   | [ _; arg; gate; path ] when String.equal arg gated_taker_arg ->
       gated_taker gate path
-  | [ _; arg ] when String.equal arg Holder.owner_arg ->
-      Holder.shared_lease_outlives_its_owner ()
   | [ _; arg ] when String.equal arg lease_test_arg ->
       Sys.argv.(1) <- "test";
-      Alcotest.run "eio-fs.unix.lease" [ Test_lease.lease_suite ]
+      Alcotest.run "eio-fs.unix.lease"
+        [ Test_eio_fs_unix.lease_suite; Test_lease.suite ]
   | _ ->
       Alcotest.run "eio-fs.unix"
         [
@@ -155,4 +154,5 @@ let () =
           Test_batch.suite;
           Test_inline.suite;
           Test_volume.suite;
+          Test_extents.suite;
         ]

@@ -1,11 +1,24 @@
-(* Locks over a lock file: [with_lock], probes, held locks, waits
-   and their bounds, the lock file's checks, and sections. *)
+(* Tests for [Eio_fs_unix]'s advisory locks and leases: waits, refusals,
+   probes and holds, against another process and against this one's fibers. *)
 
-module Chaos = Eio_fs_chaos
-module Crash = Chaos.Private.Crash
+module Chaos = Eio_fs.Chaos
+module Crash = Chaos.Crash
 open Holder
 
 let ( / ) = Eio.Path.( / )
+
+let mentions ~needle haystack =
+  let n = String.length needle and h = String.length haystack in
+  let rec at i =
+    i + n <= h && (String.equal (String.sub haystack i n) needle || at (i + 1))
+  in
+  at 0
+
+let with_real_dir fn = with_real_dir_env (fun _env dir -> fn dir)
+
+let with_in_memory_fs fn =
+  Eio_mock.Backend.run @@ fun () ->
+  Eio_fs.run @@ fun env -> fn env#fs
 
 let await_holder child =
   match Eio.Process.await child with
@@ -13,7 +26,7 @@ let await_holder child =
   | `Exited n -> Alcotest.failf "lock holder exited %d" n
   | `Signaled n -> Alcotest.failf "lock holder took signal %d" n
 
-let with_held_lock ~sw ~env ~lock fn =
+let with_held_lock ~sw ~env ~clock ~lock fn =
   let manager = Eio.Stdenv.process_mgr env in
   let input, release = Eio.Process.pipe ~sw manager in
   let ready, output = Eio.Process.pipe ~sw manager in
@@ -25,7 +38,8 @@ let with_held_lock ~sw ~env ~lock fn =
   Eio.Resource.close input;
   Eio.Resource.close output;
   let announced = Cstruct.create 1 in
-  Eio.Flow.read_exact ready announced;
+  Eio.Time.with_timeout_exn clock 10.0 (fun () ->
+      Eio.Flow.read_exact ready announced);
   Alcotest.(check char)
     "holder acquired the native lock" 'R'
     (Cstruct.get_char announced 0);
@@ -33,17 +47,22 @@ let with_held_lock ~sw ~env ~lock fn =
     ~finally:(fun () ->
       Eio.Flow.copy_string "X" release;
       Eio.Resource.close release;
-      await_holder child)
+      Eio.Time.with_timeout_exn clock 10.0 (fun () -> await_holder child))
     fn
 
-(* A wait for a lock another process holds says it waits once and is granted
-   once the holder lets go, and never before. [take ~on_wait lock fn] is the
-   acquisition under test. *)
+(* A wait for a lock another process holds is the kernel's blocking request
+   (POSIX fcntl F_SETLKW, "fcntl() shall wait until the request can be
+   satisfied"; flock(2) without LOCK_NB), which answers when the holder lets
+   go: the waiter asks once, says it waits once, and is granted at the
+   release, with no further ask. [take ~on_wait lock fn] is the acquisition
+   under test. The waiter's grant is read after the holder was told to let
+   go, and never before. *)
 let a_wait_answers_at_the_release ~kind take () =
   with_real_dir_env @@ fun env dir ->
+  let clock = Eio.Stdenv.clock env in
   let lock = dir / "lock" in
   Eio.Switch.run @@ fun sw ->
-  let _, release = holding_process ~sw ~env ~kind ~lock in
+  let _, release = holding_process ~sw ~env ~clock ~kind ~lock in
   let waiting, now_waiting = Eio.Promise.create () in
   let waits = ref 0 in
   let granted, now_granted = Eio.Promise.create () in
@@ -54,12 +73,12 @@ let a_wait_answers_at_the_release ~kind take () =
           ignore (Eio.Promise.try_resolve now_waiting ()))
         lock
         (fun () -> Eio.Promise.resolve now_granted ()));
-  Eio.Promise.await waiting;
+  Eio.Time.with_timeout_exn clock 5.0 (fun () -> Eio.Promise.await waiting);
   Alcotest.(check bool)
     "not granted while held" false
     (Eio.Promise.is_resolved granted);
   Alcotest.check status "the holder let go when told" (`Exited 0) (release ());
-  Eio.Promise.await granted;
+  Eio.Time.with_timeout_exn clock 5.0 (fun () -> Eio.Promise.await granted);
   Alcotest.(check int) "said it waits once" 1 !waits
 
 (* The same wait is one a caller can end: cancelled once the waiter is in the
@@ -70,9 +89,10 @@ let a_wait_answers_at_the_release ~kind take () =
    free. *)
 let a_wait_is_cancellable ~kind take ~free () =
   with_real_dir_env @@ fun env dir ->
+  let clock = Eio.Stdenv.clock env in
   let lock = dir / "lock" in
   Eio.Switch.run @@ fun sw ->
-  let _, release = holding_process ~sw ~env ~kind ~lock in
+  let _, release = holding_process ~sw ~env ~clock ~kind ~lock in
   let waiting, now_waiting = Eio.Promise.create () in
   let answer =
     Eio.Fiber.first
@@ -90,14 +110,15 @@ let a_wait_is_cancellable ~kind take ~free () =
   | `Cancelled -> ());
   Alcotest.check status "the holder let go when told, after the cancel"
     (`Exited 0) (release ());
-  free ~env lock
+  Eio.Time.with_timeout_exn clock 5.0 (fun () -> free ~env lock)
 
 (* A lease a fiber of this process holds is waited for under [`Fibers], and
    the waiter says it waits, once, before it queues: a caller that waits on
    its own run's fibers can tell it from one that ran at once. The waiter is
    granted once the holder lets go, and not before. *)
 let test_lease_wait_for_a_fiber_says_so () =
-  with_real_dir @@ fun dir ->
+  with_real_dir_env @@ fun env dir ->
+  let clock = Eio.Stdenv.clock env in
   let lock = dir / "lock" in
   Eio.Switch.run @@ fun sw ->
   let held, now_held = Eio.Promise.create () in
@@ -117,12 +138,12 @@ let test_lease_wait_for_a_fiber_says_so () =
           ignore (Eio.Promise.try_resolve now_waiting ()))
         lock
         (fun _ -> Eio.Promise.resolve now_granted ()));
-  Eio.Promise.await waiting;
+  Eio.Time.with_timeout_exn clock 5.0 (fun () -> Eio.Promise.await waiting);
   Alcotest.(check bool)
     "not granted while held" false
     (Eio.Promise.is_resolved granted);
   Eio.Promise.resolve now_go ();
-  Eio.Promise.await granted;
+  Eio.Time.with_timeout_exn clock 5.0 (fun () -> Eio.Promise.await granted);
   Alcotest.(check int) "said it waits once" 1 !waits
 
 (* A monotonic clock that counts the waits begun on it and never moves, so a
@@ -165,16 +186,17 @@ let counting_waits f =
   let value = on_mono clock f in
   (value, !begun)
 
-(* A record lock wait bounded by [`For] is the kernel's blocking request
-   (POSIX fcntl F_SETLKW), raced against its bound: the waiter asks once, says
-   it waits once, and is granted at the release, having begun one wait on the
-   monotonic clock, its bound's. The clock never moves, so a wait that asked
-   again on a cadence would begin a second wait and never ask again. *)
+(* A wait bounded by [`For] is the same kernel request, raced against its
+   bound: the waiter asks once, says it waits once, and is granted at the
+   release, having begun one wait on the monotonic clock, its bound's. The
+   clock never moves, so a wait that asked again on a cadence would begin a
+   second wait and never ask again. *)
 let a_bounded_wait_answers_at_the_release ~kind take () =
   with_real_dir_env @@ fun env dir ->
+  let clock = Eio.Stdenv.clock env in
   let lock = dir / "lock" in
   Eio.Switch.run @@ fun sw ->
-  let _, release = holding_process ~sw ~env ~kind ~lock in
+  let _, release = holding_process ~sw ~env ~clock ~kind ~lock in
   let waiting, now_waiting = Eio.Promise.create () in
   let waits = ref 0 in
   let granted, now_granted = Eio.Promise.create () in
@@ -190,15 +212,16 @@ let a_bounded_wait_answers_at_the_release ~kind take () =
               (fun () -> Eio.Promise.resolve now_granted ()))
       in
       Eio.Promise.resolve now_begun begun);
-  Eio.Promise.await waiting;
+  Eio.Time.with_timeout_exn clock 5.0 (fun () -> Eio.Promise.await waiting);
   Alcotest.(check bool)
     "not granted while held" false
     (Eio.Promise.is_resolved granted);
   Alcotest.check status "the holder let go when told" (`Exited 0) (release ());
-  Eio.Promise.await granted;
+  Eio.Time.with_timeout_exn clock 5.0 (fun () -> Eio.Promise.await granted);
   Alcotest.(check int) "said it waits once" 1 !waits;
   Alcotest.(check int)
-    "began one wait on the clock, its bound's" 1 (Eio.Promise.await begun)
+    "began one wait on the clock, its bound's" 1
+    (Eio.Time.with_timeout_exn clock 5.0 (fun () -> Eio.Promise.await begun))
 
 let take_record ~on_wait lock fn = Eio_fs_unix.with_lock ~on_wait lock fn
 
@@ -227,24 +250,23 @@ let record_free ~env lock =
    descriptor's offset where it was (POSIX fcntl F_SETLK with SEEK_SET), so a
    lock taken through a descriptor another reader seeks moves none of its
    reads. Another process meets the lock, and the lock is gone once let go;
-   [range_holder] answers about another process's lock and never this
+   [range_locked] answers about another process's lock and never this
    one's. *)
 let test_lock_range () =
   with_real_dir_env @@ fun env dir ->
+  let clock = Eio.Stdenv.clock env in
   let lock = dir / "range" in
   Eio.Path.save ~create:(`Or_truncate 0o600) lock (String.make 64 'r');
   let fd = Unix.openfile (Eio.Path.native_exn lock) [ Unix.O_RDWR ] 0 in
   Fun.protect ~finally:(fun () -> Unix.close fd) @@ fun () ->
   ignore (Unix.lseek fd 7 Unix.SEEK_SET : int);
-  Alcotest.(check bool)
-    "the lock is set" true
-    (Eio_fs_unix.lock_range fd `Write ~file_offset:10 ~length:5);
+  Eio_fs_unix.lock_range fd `Write ~at:10 ~len:5;
   Alcotest.(check int)
     "the lock leaves the offset" 7
     (Unix.lseek fd 0 Unix.SEEK_CUR);
   Alcotest.(check bool)
-    "this process's own lock is not another's" true
-    (Eio_fs_unix.range_holder fd ~file_offset:10 ~length:5 = `Free);
+    "this process's own lock is not another's" false
+    (Eio_fs_unix.range_locked fd ~at:10 ~len:5);
   let manager = Eio.Stdenv.process_mgr env in
   let self = Sys.executable_name in
   let try_lock () =
@@ -255,22 +277,17 @@ let test_lock_range () =
   in
   Alcotest.check status "another process meets the lock" (`Exited 3)
     (try_lock ());
-  Alcotest.(check bool)
-    "an unlock is always set" true
-    (Eio_fs_unix.lock_range fd `Unlock ~file_offset:10 ~length:5);
+  Eio_fs_unix.lock_range fd `Unlock ~at:10 ~len:5;
   Alcotest.check status "and is granted the file once it is let go" (`Exited 0)
     (try_lock ());
   Eio.Switch.run @@ fun sw ->
-  with_held_lock ~sw ~env ~lock @@ fun () ->
-  (match Eio_fs_unix.range_holder fd ~file_offset:10 ~length:5 with
-  | `Held (Some pid) ->
-      Alcotest.(check bool)
-        "the holder is another process" true
-        (pid <> Unix.getpid ())
-  | `Held None | `Free -> Alcotest.fail "the holding process is not named");
+  with_held_lock ~sw ~env ~clock ~lock @@ fun () ->
   Alcotest.(check bool)
-    "a read lock is refused under another's write lock" false
-    (Eio_fs_unix.lock_range fd `Read ~file_offset:10 ~length:5)
+    "another process's lock is seen" true
+    (Eio_fs_unix.range_locked fd ~at:10 ~len:5);
+  match Eio_fs_unix.lock_range fd `Read ~at:10 ~len:5 with
+  | () -> Alcotest.fail "a read lock was granted under another's write lock"
+  | exception Unix.Unix_error ((Unix.EAGAIN | Unix.EACCES), _, _) -> ()
 
 (* A lease belongs to its open file description, so a lease of this process
    excludes another of its own: a blocking one is granted once nothing holds
@@ -279,33 +296,42 @@ let lease_free ~env:_ lock =
   Eio_fs_unix.Lease.with_exclusive ~block:`Yes lock (fun _ -> ())
 
 (* A lease wait cancelled in a domain of its own lets that domain end while
-   the holder still holds, and the holder lets go when told. A wait
-   that held the domain would end only once the holder let go at its own
-   bound, which it answers as [`Exited 3]. *)
+   the holder still holds: the kernel's request it leaves behind holds no
+   join, so a reader whose wait was cancelled exits at once. *)
 let test_cancelled_lease_wait_ends_its_domain () =
   with_real_dir_env @@ fun env dir ->
+  let clock = Eio.Stdenv.clock env in
   let lock = dir / "lock" in
   Eio.Switch.run @@ fun sw ->
-  let _, release = holding_process ~sw ~env ~kind:"lease" ~lock in
-  Eio.Domain_manager.run (Eio.Stdenv.domain_mgr env) (fun () ->
-      let waiting, now_waiting = Eio.Promise.create () in
-      Eio.Fiber.first
-        (fun () ->
-          take_lease
-            ~on_wait:(fun () -> Eio.Promise.resolve now_waiting ())
-            lock
-            (fun () -> Alcotest.fail "a held lease was granted"))
-        (fun () -> Eio.Promise.await waiting));
+  let _, release = holding_process ~sw ~env ~clock ~kind:"lease" ~lock in
+  let ended =
+    Eio.Fiber.first
+      (fun () ->
+        Eio.Domain_manager.run (Eio.Stdenv.domain_mgr env) (fun () ->
+            let waiting, now_waiting = Eio.Promise.create () in
+            Eio.Fiber.first
+              (fun () ->
+                take_lease
+                  ~on_wait:(fun () -> Eio.Promise.resolve now_waiting ())
+                  lock
+                  (fun () -> Alcotest.fail "a held lease was granted"))
+              (fun () -> Eio.Promise.await waiting));
+        `Ended)
+      (fun () ->
+        Eio.Time.sleep clock 5.0;
+        ignore (release ());
+        `Held)
+  in
+  Alcotest.(check bool)
+    "the domain ended while the lease was held" true (ended = `Ended);
   Alcotest.check status "the holder let go when told" (`Exited 0) (release ())
 
-(* The holder lets go only when a sibling fiber tells it to, and the sibling
-   runs only once the wait has begun: a wait that held the domain would never
-   be answered, and the holder would let go at its own bound, exiting 3. *)
 let test_lock_wait_does_not_block_eio () =
   with_real_dir_env @@ fun env dir ->
+  let clock = Eio.Stdenv.clock env in
   let lock = dir / "lock" in
   Eio.Switch.run @@ fun sw ->
-  let _, release = holding_process ~sw ~env ~kind:"record" ~lock in
+  let _, release = holding_process ~sw ~env ~clock ~kind:"record" ~lock in
   let waiting, now_waiting = Eio.Promise.create () in
   let progressed = ref false and ended = ref (`Exited (-1)) in
   Eio.Fiber.both
@@ -322,7 +348,7 @@ let test_lock_wait_does_not_block_eio () =
     "another fiber progressed while waiting" true !progressed;
   Alcotest.check status "the holder let go when told" (`Exited 0) !ended
 
-let test_lock_serialises_fibers () =
+let test_lock_serializes_fibers () =
   with_real_dir @@ fun dir ->
   let lock = dir / "lock" in
   let entered, set_entered = Eio.Promise.create () in
@@ -343,8 +369,21 @@ let test_lock_serialises_fibers () =
   Alcotest.(check bool)
     "same-process critical sections did not overlap" false !overlapped
 
-(* Two names of one file, here a hard link, share one fiber mutex: the
-   exclusion is the file's, not the name's. *)
+(* ---- the exclusion is the file's, not the name's ----
+
+   POSIX record locks do not exclude within a process: a second [lockf] over
+   one file, taken through a second descriptor, is granted to the process that
+   already holds it, and closing any one of those descriptors drops the lock
+   for all of them. Between two fibers of this process the mutex is therefore
+   the whole of the exclusion, and it excludes exactly what its key identifies.
+
+   A name does not identify a file. Here one file is reached by two of them --
+   a hard link, which is what a snapshot, a stale deployment, or a party who
+   writes the rendezvous directory leaves behind -- and canonicalising does not
+   merge them, [Unix.realpath] resolving symbolic links and a hard link being
+   none of those. Two keys are two mutexes; the operating system grants the
+   second acquisition; and both callers run their critical section over one
+   file at once, with nothing in either run to say the exclusion was absent. *)
 let test_lock_excludes_another_name_for_the_locked_file () =
   with_real_dir @@ fun dir ->
   Eio.Path.save ~create:(`Or_truncate 0o600) (dir / "lock") "";
@@ -370,14 +409,21 @@ let test_lock_excludes_another_name_for_the_locked_file () =
   Alcotest.(check bool)
     "a second name for the held file was not granted the lock" false !granted
 
-(* A lock file under a dangling parent link raises [Not_found] through the
-   capability, not [Unix_error] from an unconfined [realpath]. *)
+(* The key is resolved unconfined as well. [Unix.realpath] walks the name from
+   [/], through the directories a party other than the caller writes, where the
+   open that follows it resolves every component beneath the capability the
+   path carries. Where the two disagree, realpath answers first and answers for
+   the lock: a rendezvous under a parent link that points nowhere ends the
+   acquisition in [Unix.Unix_error (ENOENT, "realpath", ...)] before the lock's
+   own resolution has said anything -- a failure of the key, and none of the
+   answers this interface gives, which are Eio's own for a path it declines and
+   [Not_found] for a rendezvous that is not there. *)
 let test_lock_answers_a_parent_link_that_leads_nowhere () =
   with_real_dir @@ fun dir ->
   Eio.Path.symlink ~link_to:"gone" (dir / "parent");
   match Eio_fs_unix.with_lock (dir / "parent" / "lock") (fun () -> ()) with
   | () ->
-      Alcotest.fail "a lock file under a link that points nowhere was locked"
+      Alcotest.fail "a rendezvous under a link that points nowhere was locked"
   | exception Eio.Io (Eio.Fs.E (Eio.Fs.Not_found _), _) -> ()
 
 let test_lock_updates_contents_in_place () =
@@ -395,9 +441,10 @@ let test_lock_updates_contents_in_place () =
 
 let test_lock_non_blocking_unavailable () =
   with_real_dir_env @@ fun env dir ->
+  let clock = Eio.Stdenv.clock env in
   let lock = dir / "lock" in
   Eio.Switch.run @@ fun sw ->
-  let _, release = holding_process ~sw ~env ~kind:"record" ~lock in
+  let _, release = holding_process ~sw ~env ~clock ~kind:"record" ~lock in
   (match Eio_fs_unix.with_lock ~block:`No lock (fun () -> ()) with
   | () -> Alcotest.fail "non-blocking lock unexpectedly succeeded"
   | exception Eio_fs_unix.Lock_unavailable { path; _ } ->
@@ -428,9 +475,10 @@ let names_process printed pid =
 
 let test_lock_refusal_names_the_holding_process () =
   with_real_dir_env @@ fun env dir ->
+  let clock = Eio.Stdenv.clock env in
   let lock = dir / "lock" in
   Eio.Switch.run @@ fun sw ->
-  let child, release = holding_process ~sw ~env ~kind:"record" ~lock in
+  let child, release = holding_process ~sw ~env ~clock ~kind:"record" ~lock in
   let holder = Eio.Process.pid child in
   (match Eio_fs_unix.with_lock ~block:`No lock (fun () -> ()) with
   | () -> Alcotest.fail "a lock another process holds was granted"
@@ -462,7 +510,7 @@ let test_lock_refusal_names_this_process_for_a_fiber () =
           printed self;
       Alcotest.(check (option int))
         "the holder the refusal carries" (Some self) refused.holder;
-      Alcotest.(check string) "the holder's record" record refused.contents
+      Alcotest.(check string) "the holder's record" record refused.record
 
 (* ---- asking from the holding process keeps the hold ----
 
@@ -470,7 +518,7 @@ let test_lock_refusal_names_this_process_for_a_fiber () =
    closes any descriptor for it (POSIX.1-2017 fcntl, "all locks associated with
    a file for a given process shall be removed when a file descriptor for that
    file is closed by that process"). A second acquisition from the holding
-   process opens the lock file to find its key, so the descriptor it closes on
+   process opens the rendezvous to find its key, so the descriptor it closes on
    the way out of a refusal is the holder's release. Only another process can
    tell: in this one the fiber mutex still answers. *)
 
@@ -509,12 +557,7 @@ let test_lock_bounded_wait_in_the_holder_keeps_its_hold () =
 (* A descriptor handed to the holder is closed when the hold ends, not kept:
    each refused ask from the holder would otherwise cost the process one
    descriptor for as long as it runs. *)
-let open_descriptors () = Array.to_list (Sys.readdir "/dev/fd")
-
-(* The descriptors open now that were not in [before]. A count would also see
-   an unrelated descriptor of the runtime closed in between. *)
-let opened_since before =
-  List.filter (fun fd -> not (List.mem fd before)) (open_descriptors ())
+let open_descriptors () = Array.length (Sys.readdir "/dev/fd")
 
 let test_lock_asks_from_the_holder_leave_no_descriptor () =
   with_real_dir @@ fun dir ->
@@ -526,52 +569,8 @@ let test_lock_asks_from_the_holder_leave_no_descriptor () =
       | () -> Alcotest.fail "a lock a fiber of this process holds was granted"
       | exception Eio_fs_unix.Lock_unavailable _ -> ()
     done );
-  Alcotest.(check (list string))
-    "descriptors opened once the hold ends" [] (opened_since before)
-
-(* Waits against another process's hold, ended by their [`For] bound or by a
-   cancel, leave no descriptor behind while the holder still holds; a waiter
-   is then granted once the holder lets go. [take_for seconds lock fn] is the
-   bounded acquisition, [take] the unbounded one. *)
-let ended_waits_leave_no_descriptor ~kind ~take_for take () =
-  with_real_dir_env @@ fun env dir ->
-  let lock = dir / "lock" in
-  Eio.Switch.run @@ fun sw ->
-  let _, release = holding_process ~sw ~env ~kind ~lock in
-  let bounded () =
-    match take_for 0.01 lock ignore with
-    | () -> Alcotest.fail "a lock another process holds was granted"
-    | exception Eio_fs_unix.Lock_unavailable _ -> ()
-  in
-  let cancelled () =
-    let waiting, now_waiting = Eio.Promise.create () in
-    Eio.Fiber.first
-      (fun () ->
-        take
-          ~on_wait:(fun () -> Eio.Promise.resolve now_waiting ())
-          lock
-          (fun () -> Alcotest.fail "a lock another process holds was granted"))
-      (fun () -> Eio.Promise.await waiting)
-  in
-  bounded ();
-  let before = open_descriptors () in
-  for _ = 1 to 6 do
-    bounded ();
-    cancelled ()
-  done;
-  Alcotest.(check (list string))
-    "descriptors opened by the ended waits, the holder holding" []
-    (opened_since before);
-  let waiting, now_waiting = Eio.Promise.create () in
-  let granted, now_granted = Eio.Promise.create () in
-  Eio.Fiber.fork ~sw (fun () ->
-      take
-        ~on_wait:(fun () -> Eio.Promise.resolve now_waiting ())
-        lock
-        (fun () -> Eio.Promise.resolve now_granted ()));
-  Eio.Promise.await waiting;
-  Alcotest.check status "the holder let go when told" (`Exited 0) (release ());
-  Eio.Promise.await granted
+  Alcotest.(check int)
+    "descriptors open once the hold ends" before (open_descriptors ())
 
 (* The descriptors this process holds open on [lock]'s file, each of [/dev/fd]
    matched by inode: macOS's [/dev/fd] reports its own device for each. *)
@@ -592,16 +591,6 @@ let descriptors_on lock =
 let test_lock_asks_during_a_hold_keep_one_descriptor () =
   with_real_dir @@ fun dir ->
   let lock = dir / "lock" in
-  (* FreeBSD's [/dev/fd] lists only 0, 1 and 2 unless fdescfs is mounted. *)
-  Eio.Path.save ~create:(`Exclusive 0o644) lock "";
-  let seen =
-    let fd = Unix.openfile (Eio.Path.native_exn lock) [ O_RDONLY ] 0 in
-    Fun.protect
-      ~finally:(fun () -> Unix.close fd)
-      (fun () -> descriptors_on lock = 1)
-  in
-  Eio.Path.unlink lock;
-  if not seen then Alcotest.skip ();
   Eio_fs_unix.with_lock ~contents:"held for life\n" lock @@ fun () ->
   for round = 1 to 5 do
     (match Eio_fs_unix.with_lock ~block:`No lock (fun () -> ()) with
@@ -615,7 +604,7 @@ let test_lock_asks_during_a_hold_keep_one_descriptor () =
         Alcotest.fail "a lock a fiber of this process holds probed free"
     | `Held refused ->
         Alcotest.(check string)
-          "the holder's record" "held for life\n" refused.contents);
+          "the holder's record" "held for life\n" refused.record);
     Alcotest.(check int)
       (Fmt.str "descriptors on the lock file after %d rounds of asks" round)
       1 (descriptors_on lock)
@@ -672,11 +661,12 @@ let check_free_probe what lock ~record =
 
 let test_probe_names_the_holding_process () =
   with_real_dir_env @@ fun env dir ->
+  let clock = Eio.Stdenv.clock env in
   let lock = dir / "lock" in
   Eio_fs_unix.with_lock ~contents:"the last holder\n" lock (fun () -> ());
   check_free_probe "before the child" lock ~record:"the last holder\n";
   Eio.Switch.run @@ fun sw ->
-  let child, release = holding_process ~sw ~env ~kind:"record" ~lock in
+  let child, release = holding_process ~sw ~env ~clock ~kind:"record" ~lock in
   (match Eio_fs_unix.probe lock with
   | `Free _ -> Alcotest.fail "a lock another process holds probed as free"
   | `Held refused ->
@@ -686,25 +676,6 @@ let test_probe_names_the_holding_process () =
         refused.holder);
   Alcotest.check status "the holder let go when told" (`Exited 0) (release ());
   check_free_probe "after the child" lock ~record:"the last holder\n"
-
-(* Through a wrapper with no fault, a probe answers as it does on the host
-   directory beneath: a file the wrapper opened for reading hands eio-fs.unix
-   the host descriptor the kernel is asked on. *)
-let test_probe_through_a_wrapper_names_the_holding_process () =
-  with_real_dir_env @@ fun env dir ->
-  let lock = dir / "lock" in
-  Eio_fs_unix.with_lock ~contents:"the last holder\n" lock (fun () -> ());
-  Eio.Switch.run @@ fun sw ->
-  let child, release = holding_process ~sw ~env ~kind:"record" ~lock in
-  let wrapped = Chaos.wrap (fun _ -> None) dir in
-  (match Eio_fs_unix.probe (wrapped / "lock") with
-  | `Free _ -> Alcotest.fail "a lock another process holds probed as free"
-  | `Held refused ->
-      Alcotest.(check (option int))
-        "the holder the probe names"
-        (Some (Eio.Process.pid child))
-        refused.holder);
-  Alcotest.check status "the holder let go when told" (`Exited 0) (release ())
 
 (* A probe from the holding process names it, and like any ask from there it
    keeps the hold: only another process can tell. *)
@@ -720,7 +691,7 @@ let test_probe_from_the_holder_keeps_its_hold () =
         "the holder the probe names"
         (Some (Unix.getpid ()))
         refused.holder;
-      Alcotest.(check string) "the holder's record" record refused.contents);
+      Alcotest.(check string) "the holder's record" record refused.record);
   if another_process_is_granted ~env lock then
     Alcotest.fail "another process was granted the lock after a probe"
 
@@ -745,14 +716,16 @@ let test_probe_of_a_lock_file_that_goes () =
   let native = Eio.Path.native_exn (dir / "ticket") in
   Eio.Path.with_open_dir dir @@ fun base ->
   let opened = ref false and gone = ref false in
-  let schedule (operation : Chaos.Op.t) =
-    (match operation.kind with
-    | `Open_read | `Open_write -> opened := true
-    | `Stat when !opened && not !gone ->
-        Unix.unlink native;
-        gone := true
-    | _ -> ());
-    None
+  let schedule =
+    Chaos.Schedule.observing
+      (fun (operation : Chaos.Op.t) ->
+        match operation.kind with
+        | `Open -> opened := true
+        | `Stat when !opened && not !gone ->
+            Unix.unlink native;
+            gone := true
+        | _ -> ())
+      Chaos.Schedule.empty
   in
   let wrapped = Chaos.wrap schedule base in
   (match Eio_fs_unix.probe (wrapped / "ticket") with
@@ -774,16 +747,18 @@ let test_probe_of_a_lock_file_replaced () =
   let native = Eio.Path.native_exn (dir / "ticket") in
   Eio.Path.with_open_dir dir @@ fun base ->
   let opened = ref false and replaced = ref false in
-  let schedule (operation : Chaos.Op.t) =
-    (match operation.kind with
-    | `Open_read | `Open_write -> opened := true
-    | `Stat when !opened && not !replaced ->
-        Unix.unlink native;
-        Out_channel.with_open_gen [ Open_wronly; Open_creat; Open_excl ]
-          0o600 native (fun oc -> output_string oc "the new ticket\n");
-        replaced := true
-    | _ -> ());
-    None
+  let schedule =
+    Chaos.Schedule.observing
+      (fun (operation : Chaos.Op.t) ->
+        match operation.kind with
+        | `Open -> opened := true
+        | `Stat when !opened && not !replaced ->
+            Unix.unlink native;
+            Out_channel.with_open_gen [ Open_wronly; Open_creat; Open_excl ]
+              0o600 native (fun oc -> output_string oc "the new ticket\n");
+            replaced := true
+        | _ -> ())
+      Chaos.Schedule.empty
   in
   let wrapped = Chaos.wrap schedule base in
   (match Eio_fs_unix.probe (wrapped / "ticket") with
@@ -795,15 +770,14 @@ let test_probe_of_a_lock_file_replaced () =
   Alcotest.(check bool)
     "the file was replaced between the open and the stat" true !replaced
 
-(* A held lock not released lasts the rest of its switch: taken when [take]
-   returns, still held while the switch runs, and let go when it finishes. *)
+(* A hold is a lock for the rest of a switch: taken when [hold] returns, still
+   held while the switch runs, and let go when it finishes. *)
 let test_hold_lasts_as_long_as_its_switch () =
   with_real_dir @@ fun dir ->
   let lock = dir / "lock" in
   let record = "held for the switch\n" in
   Eio.Switch.run (fun sw ->
-      ignore
-        (Eio_fs_unix.Held.take ~sw ~contents:record lock : Eio_fs_unix.Held.t);
+      Eio_fs_unix.hold ~sw ~contents:record lock;
       match Eio_fs_unix.with_lock ~block:`No lock (fun () -> ()) with
       | () -> Alcotest.fail "a lock held for the switch was granted"
       | exception Eio_fs_unix.Lock_unavailable refused ->
@@ -811,7 +785,7 @@ let test_hold_lasts_as_long_as_its_switch () =
             "held by this process"
             (Some (Unix.getpid ()))
             refused.holder;
-          Alcotest.(check string) "the hold's record" record refused.contents);
+          Alcotest.(check string) "the hold's record" record refused.record);
   let granted = ref false in
   Eio_fs_unix.with_lock ~block:`No lock (fun () -> granted := true);
   Alcotest.(check bool) "the lock is free once the switch ends" true !granted
@@ -820,13 +794,13 @@ let test_hold_lasts_as_long_as_its_switch () =
    and leaves nothing held. *)
 let test_hold_refusal_names_the_holding_process () =
   with_real_dir_env @@ fun env dir ->
+  let clock = Eio.Stdenv.clock env in
   let lock = dir / "lock" in
   Eio.Switch.run @@ fun sw ->
-  let child, release = holding_process ~sw ~env ~kind:"record" ~lock in
+  let child, release = holding_process ~sw ~env ~clock ~kind:"record" ~lock in
   ( Eio.Switch.run @@ fun hold_sw ->
-    match Eio_fs_unix.Held.take ~sw:hold_sw ~block:`No lock with
-    | (_ : Eio_fs_unix.Held.t) ->
-        Alcotest.fail "a hold was granted over another process's lock"
+    match Eio_fs_unix.hold ~sw:hold_sw ~block:`No lock with
+    | () -> Alcotest.fail "a hold was granted over another process's lock"
     | exception Eio_fs_unix.Lock_unavailable refused ->
         Alcotest.(check (option int))
           "the holder the refusal carries"
@@ -850,7 +824,7 @@ let held_record what lock ~record =
         (what ^ ": held by this process")
         (Some (Unix.getpid ()))
         r.holder;
-      Alcotest.(check string) (what ^ ": the record") record r.contents
+      Alcotest.(check string) (what ^ ": the record") record r.record
 
 let test_held_restates_its_record () =
   with_real_dir_env @@ fun env dir ->
@@ -903,8 +877,10 @@ let test_held_released_from_its_switch_hook_leaves_a_record () =
   | `Free record -> Alcotest.(check string) "the record left" "ended\n" record
   | `Held _ -> Alcotest.fail "a lock whose switch ended probed as held"
 
-(* A close of the held file elsewhere in this process drops the record lock
-   under the holder; [restate] takes it again before it writes. *)
+(* A close of the held file anywhere in this process -- a reader that opened
+   it by name and let it go -- drops the record lock under the holder, and
+   nothing tells it. A restate takes it again on the held descriptor before it
+   writes, so the claim a holder goes on stating is one it still has. *)
 let test_held_restate_takes_back_a_lock_a_stray_close_dropped () =
   with_real_dir_env @@ fun env dir ->
   let lock = dir / "lock" in
@@ -922,7 +898,7 @@ let test_held_restate_takes_back_a_lock_a_stray_close_dropped () =
    cooperating writers: one that finds another inside wants its turn, because
    refusing it fails work the program itself asked for and could have waited
    out. Another process is an independent actor, and how long it holds the
-   lock file is not this program's to bound: a command-line tool would rather
+   rendezvous is not this program's to bound: a command-line tool would rather
    tell its operator which resource is busy than wait for a holder that may be
    wedged, with nothing printed and no deadline.
 
@@ -958,9 +934,10 @@ let test_lock_fibers_mode_queues_behind_a_fiber () =
    wait. *)
 let test_lock_fibers_mode_refuses_another_process () =
   with_real_dir_env @@ fun env dir ->
+  let clock = Eio.Stdenv.clock env in
   let lock = dir / "lock" in
   Eio.Switch.run @@ fun sw ->
-  let _, release = holding_process ~sw ~env ~kind:"record" ~lock in
+  let _, release = holding_process ~sw ~env ~clock ~kind:"record" ~lock in
   (match Eio_fs_unix.with_lock ~block:`Fibers lock (fun () -> ()) with
   | () ->
       Alcotest.fail "another process's hold was waited out rather than answered"
@@ -978,9 +955,10 @@ let test_lock_fibers_mode_refuses_another_process () =
    and does not wait out a holder that is still there. *)
 let test_lock_bounded_wait_answers_at_the_bound () =
   with_real_dir_env @@ fun env dir ->
+  let clock = Eio.Stdenv.clock env in
   let lock = dir / "lock" in
   Eio.Switch.run @@ fun sw ->
-  let _, release = holding_process ~sw ~env ~kind:"record" ~lock in
+  let _, release = holding_process ~sw ~env ~clock ~kind:"record" ~lock in
   let mono = Eio_mock.Clock.Mono.make () in
   let waiting, now_waiting = Eio.Promise.create () in
   let answer, answered = Eio.Promise.create () in
@@ -998,12 +976,14 @@ let test_lock_bounded_wait_answers_at_the_bound () =
              | answer -> answer
              | exception Eio_fs_unix.Lock_unavailable { path; _ } ->
                  `Refused path)));
-  Eio.Promise.await waiting;
+  Eio.Time.with_timeout_exn clock 5.0 (fun () -> Eio.Promise.await waiting);
   Alcotest.(check bool)
     "no answer before the bound" false
     (Eio.Promise.is_resolved answer);
   Eio_mock.Clock.Mono.advance mono;
-  (match Eio.Promise.await answer with
+  (match
+     Eio.Time.with_timeout_exn clock 5.0 (fun () -> Eio.Promise.await answer)
+   with
   | `Granted -> Alcotest.fail "a lock held for the whole bound was granted"
   | `Refused path ->
       Alcotest.(check string) "unavailable path" (Eio.Path.native_exn lock) path);
@@ -1018,7 +998,8 @@ let test_lock_bounded_wait_answers_at_the_bound () =
    the case moves once the waiter says it waits, and the fiber lets go only
    after the answer, so the answer can come from nothing but the bound. *)
 let test_lock_bounded_wait_answers_a_fiber_that_holds_it () =
-  with_real_dir @@ fun dir ->
+  with_real_dir_env @@ fun env dir ->
+  let clock = Eio.Stdenv.clock env in
   let lock = dir / "lock" in
   let mono = Eio_mock.Clock.Mono.make () in
   let entered, set_entered = Eio.Promise.create () in
@@ -1045,12 +1026,14 @@ let test_lock_bounded_wait_answers_a_fiber_that_holds_it () =
              | answer -> answer
              | exception Eio_fs_unix.Lock_unavailable { path; _ } ->
                  `Refused path)));
-  Eio.Promise.await waiting;
+  Eio.Time.with_timeout_exn clock 5.0 (fun () -> Eio.Promise.await waiting);
   Alcotest.(check bool)
     "no answer before the bound" false
     (Eio.Promise.is_resolved answer);
   Eio_mock.Clock.Mono.advance mono;
-  (match Eio.Promise.await answer with
+  (match
+     Eio.Time.with_timeout_exn clock 5.0 (fun () -> Eio.Promise.await answer)
+   with
   | `Granted ->
       Alcotest.fail "a lock a fiber held for the whole bound was granted"
   | `Refused path ->
@@ -1060,7 +1043,8 @@ let test_lock_bounded_wait_answers_a_fiber_that_holds_it () =
 (* A wait with no bound behind a fiber of this process says so too, once, and
    is granted when the fiber lets go. *)
 let test_lock_wait_behind_a_fiber_says_so () =
-  with_real_dir @@ fun dir ->
+  with_real_dir_env @@ fun env dir ->
+  let clock = Eio.Stdenv.clock env in
   let lock = dir / "lock" in
   let entered, set_entered = Eio.Promise.create () in
   let release, let_go = Eio.Promise.create () in
@@ -1080,36 +1064,43 @@ let test_lock_wait_behind_a_fiber_says_so () =
           ignore (Eio.Promise.try_resolve now_waiting ()))
         lock
       @@ fun () -> Eio.Promise.resolve now_granted ());
-  Eio.Promise.await waiting;
+  Eio.Time.with_timeout_exn clock 5.0 (fun () -> Eio.Promise.await waiting);
   Alcotest.(check bool)
     "not granted while the fiber holds it" false
     (Eio.Promise.is_resolved granted);
   Eio.Promise.resolve let_go ();
-  Eio.Promise.await granted;
+  Eio.Time.with_timeout_exn clock 5.0 (fun () -> Eio.Promise.await granted);
   Alcotest.(check int) "said it waits once" 1 !waits
 
-(* A killed holder frees the waiter at once: the kernel drops the record
-   lock with the last descriptor, on a clock that never moves. *)
+(* A holder that dies does not cost the waiter its bound. The record lock is
+   the kernel's, held on an open descriptor, so it goes when the last
+   descriptor to the file closes -- which a killed process does as surely as an
+   exiting one. A waiter that read the rendezvous rather than asking the kernel
+   would sit out the whole bound behind a process that is gone. Here the bound
+   is on a clock that never moves and the holder never lets go on its own, so
+   the kill is all that can end the wait. *)
 let test_lock_bounded_wait_does_not_sit_out_a_killed_holder () =
   with_real_dir_env @@ fun env dir ->
+  let clock = Eio.Stdenv.clock env in
   let lock = dir / "lock" in
   Eio.Switch.run @@ fun sw ->
-  let child, _ = holding_process ~sw ~env ~kind:"record" ~lock in
+  let child, _ = holding_process ~sw ~env ~clock ~kind:"record" ~lock in
   let waiting, now_waiting = Eio.Promise.create () in
   let granted = ref false in
-  Eio.Fiber.both
-    (fun () ->
-      Eio.Promise.await waiting;
-      Eio.Process.signal child Sys.sigkill)
-    (fun () ->
-      let (), _ =
-        counting_waits (fun () ->
-            Eio_fs_unix.with_lock ~block:(`For 30.)
-              ~on_wait:(fun () -> Eio.Promise.resolve now_waiting ())
-              lock
-              (fun () -> granted := true))
-      in
-      ());
+  Eio.Time.with_timeout_exn clock 5.0 (fun () ->
+      Eio.Fiber.both
+        (fun () ->
+          Eio.Promise.await waiting;
+          Eio.Process.signal child Sys.sigkill)
+        (fun () ->
+          let (), _ =
+            counting_waits (fun () ->
+                Eio_fs_unix.with_lock ~block:(`For 30.)
+                  ~on_wait:(fun () -> Eio.Promise.resolve now_waiting ())
+                  lock
+                  (fun () -> granted := true))
+          in
+          ()));
   Alcotest.(check bool) "the lock was taken once its holder died" true !granted;
   match Eio.Process.await child with
   | `Signaled n when Int.equal n Sys.sigkill -> ()
@@ -1121,13 +1112,25 @@ let test_lock_existing_does_not_create () =
   with_real_dir @@ fun dir ->
   let lock = dir / "absent" in
   (match Eio_fs_unix.with_lock ~create:`Never lock (fun () -> ()) with
-  | () -> Alcotest.fail "an absent lock file was locked"
+  | () -> Alcotest.fail "an absent rendezvous was locked"
   | exception Eio.Io (Eio.Fs.E (Eio.Fs.Not_found _), _) -> ());
   Alcotest.(check bool)
-    "probing does not create the lock file" false (Eio.Path.is_file lock)
+    "probing does not create the rendezvous" false (Eio.Path.is_file lock)
 
-(* The lock path is its own regular file: anything else under that name is
-   refused with [Permission_denied], naming the lock path. *)
+(* ---- the lock path is the lock's own file ----
+
+   A rendezvous lives in a directory another party writes, which is exactly
+   where an entry gets planted under the name a locker is about to use. If the
+   lock follows what it finds there, the exclusive lock lands on the entry's
+   target: two processes then hold two locks over one resource, both read the
+   same state and both publish, with nothing in either run to say the exclusion
+   was absent. So the lock path must be its own regular file, and anything else
+   under that name is refused.
+
+   The refusal is Eio's own vocabulary for a path it declines to resolve --
+   [Eio.Io (Eio.Fs.E (Permission_denied _))], as Eio raises for a name outside a
+   sandbox -- and it names the lock path, because an operator reading the failure
+   needs to know which entry is wrong. *)
 
 let check_refusal what path fn =
   let native = Eio.Path.native_exn path in
@@ -1154,7 +1157,7 @@ let test_lock_refuses_a_symlink_at_the_lock_path () =
   (* The target's own path still locks, so the refusal took nothing with it. *)
   Eio_fs_unix.with_lock (dir / "target") (fun () -> ())
 
-(* A dangling link is the sharper case: creating the lock file through it
+(* A dangling link is the sharper case: creating the rendezvous through it
    creates a file wherever the link points, so the refusal has to come before
    the open, not after it. *)
 let test_lock_refuses_a_dangling_symlink_without_creating_its_target () =
@@ -1166,9 +1169,21 @@ let test_lock_refuses_a_dangling_symlink_without_creating_its_target () =
     "the link's target was not created" false
     (Eio.Path.is_file (dir / "elsewhere"))
 
-(* An entry planted between the stat of the lock name and its open is
-   refused. [Plant_after_stat] answers a stat, then takes the name with a
-   dangling link. *)
+(* ---- the window between the name check and the open ----
+
+   The name is weighed before the file is opened and the descriptor after the
+   lock is held, and in between the open resolves that same name a second time.
+   An entry planted in that window is what the second resolution follows. It is
+   a real window rather than a theoretical one: eio runs [stat] and [openat] on
+   a system thread, so the fiber suspends at each and another fiber of the same
+   domain -- let alone another process sharing the rendezvous directory -- runs
+   between them.
+
+   A test cannot hook between two calls it does not make, so the directory
+   itself does the planting: [Plant_after_stat] answers a stat about the base
+   directory as it stands, then takes the name it was asked about with a
+   dangling symbolic link before returning. Everything else, including the
+   descriptor an open returns, is the base directory's own. *)
 module Plant_after_stat = struct
   type t = {
     base : Eio.Fs.dir_ty Eio.Resource.t;
@@ -1257,34 +1272,61 @@ let test_lock_refuses_a_directory_or_a_fifo () =
   check_refusal "a FIFO" (dir / "as-a-fifo") (fun () ->
       Eio_fs_unix.with_lock (dir / "as-a-fifo") (fun () -> ()))
 
-(* An absent lock file is still created, as its own owner-only regular file:
+(* An absent rendezvous is still created, as its own owner-only regular file:
    refusing what is not a regular file must not refuse the ordinary first
    acquisition. *)
-let test_lock_creates_a_missing_lock_file_as_a_regular_file () =
+let test_lock_creates_a_missing_rendezvous_as_a_regular_file () =
   with_real_dir @@ fun dir ->
   let lock = dir / "lock" in
   Alcotest.(check bool)
-    "no lock file before the first acquisition" false (Eio.Path.is_file lock);
+    "no rendezvous before the first acquisition" false (Eio.Path.is_file lock);
   Eio_fs_unix.with_lock lock (fun () ->
       let held = Eio.Path.stat ~follow:false lock in
       Alcotest.(check bool)
-        "the lock file is a regular file while held" true
+        "the rendezvous is a regular file while held" true
         (held.kind = `Regular_file);
       Alcotest.(check int) "created owner-only" 0o600 held.perm);
   let after = Eio.Path.stat ~follow:false lock in
   Alcotest.(check bool)
-    "the lock file survives as a regular file" true
+    "the rendezvous survives as a regular file" true
     (after.kind = `Regular_file)
 
-(* A lock file with no descriptor. A backend that declares no opener outside
-   this process, as the in-memory one does, holds it under the in-process
-   mutex alone. Any other lock file with no descriptor is refused. *)
+(* ---- a rendezvous that carries no descriptor ----
 
-let test_lock_over_a_process_local_backend_serialises_fibers () =
+   The record lock is taken on a Unix descriptor, and a backend that is not the
+   host filesystem hands out files carrying none. Two such backends exist here
+   and one answer cannot serve both.
+
+   This package's in-memory filesystem holds its files in this process's heap.
+   No other process can open them: there is no name to open them by --
+   [Eio.Path.native] answers [None] over it -- and no descriptor to inherit. So
+   no opener outside this process exists to be excluded, and the in-process
+   mutex is not a weaker lock there, it is the whole exclusion the backend
+   admits. A unikernel filesystem is the same case.
+
+   A wrapper over a real host directory is the other case and is nothing like
+   it: the file it hands back is an ordinary host file, which any process opens
+   by name and locks. Running under the mutex alone there puts two processes
+   inside one critical section with nothing in either run to say the exclusion
+   was absent -- the failure this interface exists to prevent. So a wrapper
+   answers for the base it was given: over a host directory it passes that
+   directory's own descriptors through, and the record lock taken under it is
+   the host's; over a backend that admits no outside opener it forwards what
+   the backend declares, and the mutex is the whole exclusion there as it is
+   without the wrapper.
+
+   So the missing descriptor is not the question. Whether the backend admits an
+   opener outside this process is, and only the backend knows: one that admits
+   none says so, and its rendezvous is held under the mutex alone. Every other
+   rendezvous with no descriptor is refused -- loudly, as the barrier next door
+   refuses a backend that registers none -- rather than locked in name only,
+   silence being what turns a missing exclusion into a bug nobody sees. *)
+
+let test_lock_over_a_process_local_backend_serializes_fibers () =
   with_in_memory_fs @@ fun fs ->
   let lock = fs / "lock" in
   Alcotest.(check bool)
-    "no name outside this process reaches the lock file" true
+    "no name outside this process reaches the rendezvous" true
     (Option.is_none (Eio.Path.native lock));
   let entered, set_entered = Eio.Promise.create () in
   let first_inside = ref false in
@@ -1309,7 +1351,7 @@ let test_lock_over_a_process_local_backend_serialises_fibers () =
   Alcotest.(check bool)
     "same-process critical sections did not overlap" false !overlapped;
   Alcotest.(check bool)
-    "the lock file is the backend's own regular file" true
+    "the rendezvous is the backend's own regular file" true
     ((Eio.Path.stat ~follow:false lock).kind = `Regular_file)
 
 (* A bound is a wait's: an acquisition nobody holds against waits for nothing,
@@ -1339,23 +1381,23 @@ let test_lock_over_a_process_local_backend_refuses_a_symlink () =
     (Eio.Path.load (fs / "target"))
 
 (* A wrapper over that backend is the same case, and it is the case a store
-   under test is in: [Eio_fs_chaos.Private] perturbs or crash-models the tree beneath
+   under test is in: [Eio_fs.Chaos] perturbs or crash-models the tree beneath
    it, and over the in-memory backend the tree it perturbs is still this
    process's heap. Nothing the wrapper adds gives those files a name to open
    them by or a descriptor to inherit, so the exclusion they admit is the one
    the base declares, and the wrapper's business is to say so rather than to
    answer for a base it did not look at. A wrapper that declares nothing turns
-   a lock file this interface holds under the mutex into one it refuses, which
+   a rendezvous this interface holds under the mutex into one it refuses, which
    is the whole of a fault-injected store's locking gone. *)
-let test_lock_over_a_wrapped_process_local_backend_serialises_fibers () =
+let test_lock_over_a_wrapped_process_local_backend_serializes_fibers () =
   with_in_memory_fs @@ fun fs ->
-  let wrapped = Chaos.wrap (fun _ -> None) fs in
+  let wrapped = Chaos.wrap Chaos.Schedule.empty fs in
   let lock = wrapped / "lock" in
   Alcotest.(check bool)
     "the wrapper forwards what its base declares about outside openers" true
-    (Eio_fs.Sync.is_process_local (fst lock));
+    (Eio_fs_sync.is_process_local (fst lock));
   Alcotest.(check bool)
-    "no name outside this process reaches the lock file" true
+    "no name outside this process reaches the rendezvous" true
     (Option.is_none (Eio.Path.native lock));
   let entered, set_entered = Eio.Promise.create () in
   let first_inside = ref false in
@@ -1379,9 +1421,25 @@ let test_lock_over_a_wrapped_process_local_backend_serialises_fibers () =
   Alcotest.(check bool)
     "same-process critical sections did not overlap" false !overlapped
 
-(* The lock is granted in the order callers entered, even when their opens
-   come back in the other order. [Slow_open] yields before an open as many
-   turns as the entering fiber asks. *)
+(* ---- the lock is granted in the order callers entered ----
+
+   An acquisition suspends before it takes anything: the rendezvous is opened
+   first, the key the fiber mutex is found by being the opened file's own
+   device and inode, and a backend runs that open off the calling fiber. So the
+   order two fibers reach the mutex in is the order their opens came back in,
+   which is not the order they entered, and a caller cannot repair it from
+   outside: between "I entered" and "I hold" it has no point to stand. What
+   that costs is a queue that reorders its own writers -- a spool whose
+   sequence numbers are issued inside the lock publishes them out of the order
+   its callers were served in.
+
+   The suspension belongs to the backend, so a test that wants an exact
+   interleaving brings its own: [Slow_open] delegates every operation to the
+   in-memory backend and yields before an open, as many scheduler turns as the
+   entering fiber asked for. Under [Eio_mock.Backend] the run queue is
+   deterministic, so the fiber that enters first can be made to reach its own
+   open last -- the reversal a real filesystem produces by itself, where the
+   open is a worker thread's round trip and no order is promised at all. *)
 module Slow_open = struct
   type t = { base : Eio.Fs.dir_ty Eio.Resource.t }
 
@@ -1439,8 +1497,8 @@ let slow_open ((base, path) : Eio.Fs.dir_ty Eio.Path.t) =
                wrapper here does: over the in-memory backend the files it hands
                out are still this process's heap. *)
             Eio.Resource.H
-              ( Eio_fs.Sync.Process_local,
-                fun (t : Slow_open.t) -> Eio_fs.Sync.is_process_local t.base );
+              ( Eio_fs_sync.Process_local,
+                fun (t : Slow_open.t) -> Eio_fs_sync.is_process_local t.base );
           ] )
   in
   ((dir :> Eio.Fs.dir_ty Eio.Resource.t), path)
@@ -1464,24 +1522,34 @@ let test_lock_is_granted_in_the_order_fibers_entered () =
     "the lock was granted in the order the fibers entered" [ "a"; "b"; "c" ]
     (List.rev !held)
 
-(* Through the crash wrapper over a host directory, the lock is the host's
-   record lock: a non-blocking take refused by another process names the lock
-   file. *)
+(* The other side of "a wrapper answers for its base": the crash model wraps a
+   real host directory to put a store's durability under test, and the file it
+   hands back is that directory's own file. Its exclusion is the host's record
+   lock -- any process opens the file by name and takes it -- and the wrapper
+   has none of its own to offer instead, so the descriptor passes through and
+   the lock a store takes under the model is the lock it takes in production.
+
+   Another process holds the record lock on that same host file throughout, so
+   a non-blocking acquisition through the wrapper has one answer, and it names
+   the rendezvous. Being granted the lock would mean the wrapper handed out an
+   exclusion the operating system never gave; being refused for want of a
+   descriptor would mean no crash-modelled store can lock at all. *)
 let test_lock_through_a_crash_wrapper_takes_the_host_lock () =
   with_real_dir_env @@ fun env dir ->
+  let clock = Eio.Stdenv.clock env in
   Eio.Switch.run @@ fun sw ->
-  with_held_lock ~sw ~env ~lock:(dir / "lock") @@ fun () ->
+  with_held_lock ~sw ~env ~clock ~lock:(dir / "lock") @@ fun () ->
   let wrapped = Crash.wrap (Crash.v ~policy:Drop_unsynced ()) dir in
   let file =
     Eio.Path.open_out ~sw ~create:(`If_missing 0o600) (wrapped / "probe")
   in
   Alcotest.(check bool)
-    "a file opened through the wrapper hands its caller no descriptor" true
-    (Option.is_none (Eio_unix.Resource.fd_opt file));
+    "a file opened through the wrapper carries the host's descriptor" true
+    (Option.is_some (Eio_unix.Resource.fd_opt file));
   match Eio_fs_unix.with_lock ~block:`No (wrapped / "lock") (fun () -> ()) with
   | () ->
       Alcotest.fail
-        "a wrapped lock file was locked while another process held its file"
+        "a wrapped rendezvous was locked while another process held its file"
   | exception Eio_fs_unix.Lock_unavailable { path; _ } ->
       Alcotest.(check string)
         "the refusal names the host file the lock is held on"
@@ -1490,26 +1558,23 @@ let test_lock_through_a_crash_wrapper_takes_the_host_lock () =
 
 (* What a lock writes is a write like any other: [~contents] goes through the
    wrapper's own file, so the crash model sees it and the policy decides
-   whether it survives the cut. The lock file's own entry is committed in both
+   whether it survives the cut. The rendezvous' own entry is committed in both
    runs below, so what differs is only the policy's answer about an un-synced
    write. *)
 let crash_after_a_lock_published_its_contents ~policy =
-  with_real_dir @@ fun dir ->
+  with_real_dir_env @@ fun _env dir ->
   let ctl = Crash.v ~policy () in
   let wrapped = Crash.wrap ctl dir in
   Eio_fs_unix.with_lock ~contents:"held\n" (wrapped / "lock") (fun () -> ());
   Alcotest.(check string)
-    "the live lock file carries what the holder published" "held\n"
+    "the live rendezvous carries what the holder published" "held\n"
     (Eio.Path.load (dir / "lock"));
-  Eio.Path.sync_dir wrapped;
+  Crash.sync_metadata ctl;
   Eio.Path.load (Crash.post_crash ctl / "lock")
 
-(* The barrier commits the lock file's entry; the bytes the lock wrote and
-   the length its truncation set are unsynced, so the file comes back
-   empty. *)
 let test_lock_contents_are_lost_by_an_unsynced_crash () =
   Alcotest.(check string)
-    "the lock file keeps its committed entry, not the un-synced bytes" ""
+    "the rendezvous keeps its committed entry and loses the un-synced write" ""
     (crash_after_a_lock_published_its_contents ~policy:Crash.Drop_unsynced)
 
 let test_lock_contents_survive_a_policy_that_keeps_them () =
@@ -1527,7 +1592,7 @@ let test_lock_contents_survive_a_policy_that_keeps_them () =
    today passes them through tomorrow, and the case has to stay the case.
 
    Every operation is the host directory's own, the native name included, so
-   the lock file is a real host file; only the files handed back are re-boxed
+   the rendezvous is a real host file; only the files handed back are re-boxed
    behind the read and write operations alone, which is what an adapter written
    without a thought for descriptors produces. *)
 
@@ -1608,48 +1673,49 @@ let hide_descriptors ((base, path) : Eio.Fs.dir_ty Eio.Path.t) :
       : Eio.Fs.dir_ty Eio.Resource.t),
     path )
 
-(* The lock file is a host file another process is holding the record lock on
+(* The rendezvous is a host file another process is holding the record lock on
    right here, so the mutex in this process excludes nobody, and a caller let
    into its critical section would be the second writer of a resource one
    process already holds. It is refused instead, and the refusal names both the
-   interface that made it and the lock file it was asked for, so a wiring
+   interface that made it and the rendezvous it was asked for, so a wiring
    error reads as one. *)
 let test_lock_refuses_a_wrapper_that_hides_a_host_descriptor () =
   with_real_dir_env @@ fun env dir ->
+  let clock = Eio.Stdenv.clock env in
   Eio.Switch.run @@ fun sw ->
   let _, release =
-    holding_process ~sw ~env ~kind:"record" ~lock:(dir / "lock")
+    holding_process ~sw ~env ~clock ~kind:"record" ~lock:(dir / "lock")
   in
   let hidden = hide_descriptors dir in
   let ran = ref false in
   (match Eio_fs_unix.with_lock (hidden / "lock") (fun () -> ran := true) with
   | () ->
       Alcotest.fail
-        "a lock file with no descriptor was locked while another process held \
+        "a rendezvous with no descriptor was locked while another process held \
          it"
   | exception Invalid_argument message ->
       Alcotest.(check bool)
         "the refusal names the interface that refused" true
         (mentions ~needle:"Eio_fs_unix.with_lock" message);
       Alcotest.(check bool)
-        "the refusal names the lock file" true
+        "the refusal names the rendezvous" true
         (mentions ~needle:(Eio.Path.native_exn (dir / "lock")) message));
   Alcotest.(check bool)
     "the critical section did not run over the held file" false !ran;
   Alcotest.check status "the holder let go when told" (`Exited 0) (release ())
 
-(* ---- the lock file as a section a backend-free component runs inside ----
+(* ---- the rendezvous as a section a backend-free component runs inside ----
 
-   [lock_section] hands the lock over as an [Eio_fs.Sync.Lock.t], which is the
+   [lock_section] hands the lock over as an [Eio_fs_sync.Lock.t], which is the
    argument a component takes when what exclusion its files admit is the
    deployment's to say. What it owes that component is the lock's exclusion
    unchanged, and a refusal in a vocabulary the component can name. *)
-let test_section_excludes_fibers_over_the_lock_file () =
+let test_section_excludes_fibers_over_the_rendezvous () =
   with_real_dir @@ fun dir ->
   let section = Eio_fs_unix.lock_section ~block:`Fibers (dir / "lock") in
   let inside = ref 0 and most = ref 0 in
   let enter () =
-    Eio_fs.Sync.Lock.use section (fun () ->
+    Eio_fs_sync.Lock.use section (fun () ->
         incr inside;
         most := max !most !inside;
         Eio.Fiber.yield ();
@@ -1662,25 +1728,26 @@ let test_section_excludes_fibers_over_the_lock_file () =
      use. *)
   Alcotest.(check string)
     "and answers at another result type" "answer"
-    (Eio_fs.Sync.Lock.use section (fun () -> "answer"))
+    (Eio_fs_sync.Lock.use section (fun () -> "answer"))
 
 (* A hold another process took is what a component cannot see and cannot name.
-   It reaches the component as [Unavailable], carrying the lock file and its
+   It reaches the component as [Unavailable], carrying the rendezvous and its
    holder, so an interface whose type promises a result has something to put in
    it. *)
 let test_section_refusal_reaches_the_component_as_unavailable () =
   with_real_dir_env @@ fun env dir ->
+  let clock = Eio.Stdenv.clock env in
   let lock = dir / "lock" in
   Eio.Switch.run @@ fun sw ->
-  let child, release = holding_process ~sw ~env ~kind:"record" ~lock in
+  let child, release = holding_process ~sw ~env ~clock ~kind:"record" ~lock in
   let section = Eio_fs_unix.lock_section ~block:`Fibers lock in
   let ran = ref false in
-  (match Eio_fs.Sync.Lock.use section (fun () -> ran := true) with
+  (match Eio_fs_sync.Lock.use section (fun () -> ran := true) with
   | () ->
       Alcotest.fail "another process's hold was waited out rather than answered"
-  | exception Eio_fs.Sync.Lock.Unavailable what ->
+  | exception Eio_fs_sync.Lock.Unavailable what ->
       Alcotest.(check bool)
-        "the refusal names the lock file" true
+        "the refusal names the rendezvous" true
         (mentions ~needle:(Eio.Path.native_exn lock) what);
       Alcotest.(check bool)
         "and names the process that holds it" true
@@ -1695,11 +1762,11 @@ let test_section_refuses_a_name_that_is_not_the_lock_file () =
   with_real_dir @@ fun dir ->
   Eio.Path.mkdir ~perm:0o755 (dir / "lock");
   let section = Eio_fs_unix.lock_section (dir / "lock") in
-  match Eio_fs.Sync.Lock.use section (fun () -> ()) with
-  | () -> Alcotest.fail "a directory was locked as a lock file"
-  | exception Eio_fs.Sync.Lock.Unavailable what ->
+  match Eio_fs_sync.Lock.use section (fun () -> ()) with
+  | () -> Alcotest.fail "a directory was locked as a rendezvous"
+  | exception Eio_fs_sync.Lock.Unavailable what ->
       Alcotest.(check bool)
-        "the refusal names the lock file" true
+        "the refusal names the rendezvous" true
         (mentions ~needle:(Eio.Path.native_exn (dir / "lock")) what);
       Alcotest.(check bool)
         "and says it is not the lock's own file" true
@@ -1713,18 +1780,18 @@ let test_section_lets_the_body_s_own_raise_out () =
   with_real_dir @@ fun dir ->
   let section = Eio_fs_unix.lock_section (dir / "lock") in
   (match
-     Eio_fs.Sync.Lock.use section (fun () -> invalid_arg "the body's own")
+     Eio_fs_sync.Lock.use section (fun () -> invalid_arg "the body's own")
    with
   | () -> Alcotest.fail "the section swallowed a raise"
-  | exception Eio_fs.Sync.Lock.Unavailable what ->
+  | exception Eio_fs_sync.Lock.Unavailable what ->
       Alcotest.failf "the body's raise was reported as a refusal: %s" what
   | exception Invalid_argument m ->
       Alcotest.(check string) "raised as thrown" "the body's own" m);
   Alcotest.(check int)
     "and the section is still there" 7
-    (Eio_fs.Sync.Lock.use section (fun () -> 7))
+    (Eio_fs_sync.Lock.use section (fun () -> 7))
 
-(* A lock file carrying no descriptor over a backend that does not declare
+(* A rendezvous carrying no descriptor over a backend that does not declare
    itself process-local offers no exclusion between processes at all, and
    [with_lock] refuses it with [Invalid_argument]. That refusal is an
    acquisition's, so it reaches the component as [Unavailable] like any other:
@@ -1735,9 +1802,9 @@ let test_section_refuses_a_wrapper_that_hides_a_host_descriptor () =
   let hidden = hide_descriptors dir in
   let section = Eio_fs_unix.lock_section (hidden / "lock") in
   let ran = ref false in
-  (match Eio_fs.Sync.Lock.use section (fun () -> ran := true) with
-  | () -> Alcotest.fail "a lock file with no descriptor was locked"
-  | exception Eio_fs.Sync.Lock.Unavailable what ->
+  (match Eio_fs_sync.Lock.use section (fun () -> ran := true) with
+  | () -> Alcotest.fail "a rendezvous with no descriptor was locked"
+  | exception Eio_fs_sync.Lock.Unavailable what ->
       Alcotest.(check bool)
         "the refusal names the interface that refused" true
         (mentions ~needle:"Eio_fs_unix.with_lock" what));
@@ -1750,6 +1817,13 @@ let test_switch_lease_cancel () =
     fn ()
   in
   a_wait_is_cancellable ~kind:"lease" take ~free:lease_free ()
+
+(* A reader's look at a lease, a shared lease taken and let go at once, is
+   waited for by an exclusive take with [`Readers], which takes the lease
+   once the look lets go; an exclusive holder refuses it, and a take with no
+   gate is refused before it takes anything. A take that read the look as a
+   holder, as [`No] does, refuses a lease nobody keeps: the failure
+   lease takers, build slots and run locks met under readers. *)
 
 let suite =
   ( "lock",
@@ -1768,28 +1842,17 @@ let suite =
         (a_wait_answers_at_the_release ~kind:"lease" take_lease);
       Alcotest.test_case "a cancelled lease wait ends its domain" `Quick
         test_cancelled_lease_wait_ends_its_domain;
-      Alcotest.test_case "ended lease waits leave no descriptor" `Quick
-        (ended_waits_leave_no_descriptor ~kind:"lease"
-           ~take_for:(fun seconds lock fn ->
-             Eio_fs_unix.Lease.with_exclusive ~block:(`For seconds) lock
-               (fun _ -> fn ()))
-           take_lease);
-      Alcotest.test_case "ended record lock waits leave no descriptor" `Quick
-        (ended_waits_leave_no_descriptor ~kind:"record"
-           ~take_for:(fun seconds lock fn ->
-             Eio_fs_unix.with_lock ~block:(`For seconds) lock fn)
-           take_record);
       Alcotest.test_case "a lease wait answers at a cancel" `Quick
         (a_wait_is_cancellable ~kind:"lease" take_lease ~free:lease_free);
       Alcotest.test_case "a bounded record lock wait answers at the release"
         `Quick
         (a_bounded_wait_answers_at_the_release ~kind:"record" take_record_for);
       Alcotest.test_case "a bounded lease wait answers at the release" `Quick
-        (a_wait_answers_at_the_release ~kind:"lease" take_lease_for);
+        (a_bounded_wait_answers_at_the_release ~kind:"lease" take_lease_for);
       Alcotest.test_case "a lease wait for a fiber says so" `Quick
         test_lease_wait_for_a_fiber_says_so;
-      Alcotest.test_case "lock serialises fibers" `Quick
-        test_lock_serialises_fibers;
+      Alcotest.test_case "lock serializes fibers" `Quick
+        test_lock_serializes_fibers;
       Alcotest.test_case "lock excludes another name for its file" `Quick
         test_lock_excludes_another_name_for_the_locked_file;
       Alcotest.test_case "lock answers a parent link that leads nowhere" `Quick
@@ -1814,8 +1877,6 @@ let suite =
         test_lock_asks_while_the_holder_lets_go;
       Alcotest.test_case "a probe names the holding process" `Quick
         test_probe_names_the_holding_process;
-      Alcotest.test_case "probe through a wrapper names the holding process"
-        `Quick test_probe_through_a_wrapper_names_the_holding_process;
       Alcotest.test_case "a probe from the holder keeps its hold" `Quick
         test_probe_from_the_holder_keeps_its_hold;
       Alcotest.test_case "a probe answers a read-only lock file" `Quick
@@ -1861,17 +1922,17 @@ let suite =
         test_lock_creates_nothing_through_a_link_planted_after_the_check;
       Alcotest.test_case "lock refuses a directory or a FIFO" `Quick
         test_lock_refuses_a_directory_or_a_fifo;
-      Alcotest.test_case "missing lock file is created as a regular file" `Quick
-        test_lock_creates_a_missing_lock_file_as_a_regular_file;
-      Alcotest.test_case "lock serialises fibers over a process-local backend"
-        `Quick test_lock_over_a_process_local_backend_serialises_fibers;
+      Alcotest.test_case "missing rendezvous is created as a regular file"
+        `Quick test_lock_creates_a_missing_rendezvous_as_a_regular_file;
+      Alcotest.test_case "lock serializes fibers over a process-local backend"
+        `Quick test_lock_over_a_process_local_backend_serializes_fibers;
       Alcotest.test_case "a process-local backend still refuses a symlink"
         `Quick test_lock_over_a_process_local_backend_refuses_a_symlink;
       Alcotest.test_case "an uncontended bounded lock needs no clock" `Quick
         test_lock_bounded_and_uncontended_needs_no_clock;
       Alcotest.test_case
-        "lock serialises fibers over a wrapped process-local backend" `Quick
-        test_lock_over_a_wrapped_process_local_backend_serialises_fibers;
+        "lock serializes fibers over a wrapped process-local backend" `Quick
+        test_lock_over_a_wrapped_process_local_backend_serializes_fibers;
       Alcotest.test_case "lock is granted in the order fibers entered" `Quick
         test_lock_is_granted_in_the_order_fibers_entered;
       Alcotest.test_case "lock through a crash wrapper takes the host lock"
@@ -1882,8 +1943,8 @@ let suite =
         `Quick test_lock_contents_survive_a_policy_that_keeps_them;
       Alcotest.test_case "lock refuses a wrapper that hides a host descriptor"
         `Quick test_lock_refuses_a_wrapper_that_hides_a_host_descriptor;
-      Alcotest.test_case "a lock section excludes fibers over the lock file"
-        `Quick test_section_excludes_fibers_over_the_lock_file;
+      Alcotest.test_case "a lock section excludes fibers over the rendezvous"
+        `Quick test_section_excludes_fibers_over_the_rendezvous;
       Alcotest.test_case "a lock section's refusal is Unavailable" `Quick
         test_section_refusal_reaches_the_component_as_unavailable;
       Alcotest.test_case

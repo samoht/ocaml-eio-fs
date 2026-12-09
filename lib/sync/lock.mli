@@ -1,16 +1,13 @@
 (** The critical section a component runs its file operations inside, supplied
-    by whoever deploys it. The host decides what exclusion a directory needs: on
-    a POSIX host another process can open the same files, so the section is a
-    record lock ([Eio_fs_unix.with_lock]); where the backend declares
-    [Eio_fs.Sync.Process_local], excluding fibers is enough. *)
+    by whoever deploys it. What exclusion a directory admits is the host's to
+    say: on a POSIX host another process can open the same files, so the section
+    is a record lock ([Eio_fs_unix.with_lock]); where the backend declares
+    [Eio_fs_sync.Process_local], the fiber exclusion is the whole of it. *)
 
 type t
-(** The type for critical-section runners. *)
+(** A critical-section runner. *)
 
 exception Unavailable of string
-(** Raised by {!use} when a section cannot be entered, with what refused it. A
-    runner raises it in place of its lock's own exceptions, so a component that
-    cannot name the lock still names the refusal. *)
 
 val use : t -> (unit -> 'a) -> 'a
 (** [use t f] runs [f] inside [t]'s section and is what [f] returns. One [t]
@@ -30,7 +27,7 @@ val none : t
 (** The caller's lock, as the section it runs. *)
 module type S = sig
   type t
-  (** The type for lock handles. *)
+  (** The lock handle. *)
 
   val use : t -> (unit -> 'a) -> 'a
   (** [use t f] runs [f] under [t], holding [t] for the whole call. A component

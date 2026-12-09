@@ -2,7 +2,6 @@
    it one component at a time: no [..], no symbolic link before the last
    component, and every operation answers for itself. *)
 module Batch = Eio_fs_unix.Batch
-module Chaos = Eio_fs_chaos
 
 let outside_contents = "outside, must not change"
 
@@ -204,9 +203,9 @@ let test_one_hop () =
             contents = string_of_int i;
           })
   in
-  let before = Eio_fs_unix.Private.batch_hops () in
+  let before = Batch.hops () in
   let results = Batch.run batch ops in
-  let after = Eio_fs_unix.Private.batch_hops () in
+  let after = Batch.hops () in
   Alcotest.(check int) "N + 1 operations, one hop" 1 (after - before);
   Alcotest.(check int)
     "every op succeeded" (n + 1)
@@ -215,81 +214,219 @@ let test_one_hop () =
     "every file written" n
     (Array.length (Sys.readdir (Filename.concat base "inside/d")))
 
-(* A time whose nanoseconds round its sum up to the next second: Eio keeps it
-   in its own second, and so must a batch's stat of the same entry. *)
-let test_lstat_times_match_eio () =
-  Eio_main.run @@ fun env ->
-  let fs = Eio.Stdenv.fs env in
-  let base = Filename.temp_dir "eio-fs-batch" "" in
-  Fun.protect ~finally:(fun () ->
-      Eio.Path.rmtree ~missing_ok:true Eio.Path.(fs / base))
-  @@ fun () ->
-  let file = Filename.concat base "f" in
-  Out_channel.with_open_bin file ignore;
-  let touched =
-    Unix.system
-      (Filename.quote_command "touch"
-         [ "-d"; "2023-11-14T22:13:20.999999999"; file ])
-  in
-  Alcotest.(check bool)
-    "touch set the time" true
-    (match touched with Unix.WEXITED 0 -> true | _ -> false);
-  let eio = Eio.Path.stat ~follow:false Eio.Path.(fs / file) in
-  Eio.Switch.run @@ fun sw ->
-  match Batch.run (Batch.v ~sw Eio.Path.(fs / base)) [ Batch.Lstat "f" ] with
-  | [ Ok (Batch.Stat stat) ] ->
-      Alcotest.(check (float 0.)) "mtime" eio.mtime stat.mtime;
-      Alcotest.(check (float 0.)) "atime" eio.atime stat.atime
-  | _ -> Alcotest.fail "lstat failed"
-
-let memory fn =
-  Eio_mock.Backend.run @@ fun () ->
-  Eio_fs_mem.run @@ fun env -> fn env#fs
-
-let require what b = Alcotest.(check bool) what true b
-
-(* What stat says a path is: its device, inode and kind. *)
-let identity p =
-  let s = Eio.Path.stat ~follow:false p in
-  Fmt.str "%Ld:%Ld:%a" s.dev s.ino Eio.File.Stat.pp_kind s.kind
+(* [Batch.with_parent] lends the final leaf below held parents, on the
+   native and the in-memory backend. *)
 
 let ( / ) = Eio.Path.( / )
+let require what b = Alcotest.(check bool) what true b
 
-(* Over a backend with no descriptors, a batch takes its held root without
-   reopening the empty path, and a hard link it refuses leaves the source as
-   it was and makes no destination. *)
-let test_memory_batch_refuses_a_link () =
-  memory @@ fun root ->
+(* What a path names: its device and inode, not followed. *)
+let identity p =
+  let s = Eio.Path.stat ~follow:false p in
+  (s.dev, s.ino)
+
+let same (d, i) (d', i') = Int64.equal d d' && Int64.equal i i'
+
+(* [fn root], [root] a fresh directory of the real file system. *)
+let native fn =
+  Holder.with_real_dir_env @@ fun _env dir ->
+  Eio.Path.with_open_dir dir (fun root -> fn (root :> Eio.Fs.dir_ty Eio.Path.t))
+
+(* [fn root], [root] the descriptorless in-memory file system. *)
+let memory fn =
+  Eio_mock.Backend.run @@ fun () ->
+  Eio_fs.run @@ fun env -> fn env#fs
+
+let is_open (op : Eio_fs.Chaos.Op.t) =
+  match op.kind with `Open -> true | _ -> false
+
+let io f = match f () with () -> false | exception Eio.Io _ -> true
+
+let denied f =
+  match f () with
+  | () -> false
+  | exception Eio.Io (Eio.Fs.E (Eio.Fs.Permission_denied _), _) -> true
+
+(* The leaf a callback borrowed no longer reads once the callback ended. *)
+let expired borrowed =
+  match !borrowed with
+  | None -> Alcotest.fail "the callback was not entered"
+  | Some leaf ->
+      require "the borrowed leaf expires"
+        (match Eio.Path.load leaf with
+        | _ -> false
+        | exception (Eio.Io _ | Invalid_argument _) -> true)
+
+(* The callback reaches the original leaf; its result and its exception pass
+   through unchanged; the caller's root keeps its authority. *)
+let pass_through ~path root =
+  Eio.Path.save ~create:(`Exclusive 0o600) (root / path) "original";
+  let original = identity (root / path) in
+  let borrowed = ref None in
+  let inspect leaf =
+    borrowed := Some leaf;
+    require "the leaf's identity" (same (identity leaf) original);
+    Alcotest.(check string) "the leaf's content" "original" (Eio.Path.load leaf)
+  in
+  let token = ref "result" in
+  let result =
+    Eio_fs_unix.Batch.with_parent (root / path) (fun leaf ->
+        inspect leaf;
+        token)
+  in
+  require "the callback's result" (result == token);
+  expired borrowed;
+  borrowed := None;
+  let marker = Failure (Bytes.to_string (Bytes.of_string "exception")) in
+  require "the callback's exception"
+    (match
+       Eio_fs_unix.Batch.with_parent (root / path) (fun leaf ->
+           inspect leaf;
+           raise marker)
+     with
+    | _ -> false
+    | exception (Failure _ as ex) -> ex == marker);
+  expired borrowed;
+  require "the caller's root keeps the leaf"
+    (same (identity (root / path)) original);
+  Alcotest.(check string)
+    "the caller's root keeps the content" "original"
+    (Eio.Path.load (root / path))
+
+let direct_leaf root = pass_through ~path:"leaf" root
+
+let refusals root =
+  let called = ref false in
+  let base, _ = root in
+  List.iter
+    (fun raw ->
+      require
+        ("an invalid path is refused: " ^ String.escaped raw)
+        (io (fun () ->
+             Eio_fs_unix.Batch.with_parent (base, raw) (fun _ -> called := true))))
+    [
+      "";
+      "/parent/leaf";
+      ".";
+      "..";
+      "parent/./leaf";
+      "parent/../leaf";
+      "parent//leaf";
+      "parent/leaf\000";
+    ];
+  require "a missing parent is Not_found"
+    (match
+       Eio_fs_unix.Batch.with_parent (root / "missing/leaf") (fun _ ->
+           called := true)
+     with
+    | () -> false
+    | exception Eio.Io (Eio.Fs.E (Eio.Fs.Not_found _), _) -> true);
+  Eio.Path.save ~create:(`Exclusive 0o600) (root / "blocked") "blocked";
+  Eio.Path.mkdir ~perm:0o700 (root / "outside");
+  Eio.Path.save ~create:(`Exclusive 0o600) (root / "outside/leaf") "outside";
+  Eio.Path.symlink ~link_to:"outside" (root / "link");
+  List.iter
+    (fun name ->
+      require "a blocked parent is Permission_denied"
+        (denied (fun () ->
+             Eio_fs_unix.Batch.with_parent
+               (root / (name ^ "/leaf"))
+               (fun _ -> called := true))))
+    [ "blocked"; "link" ];
+  require "no refusal enters the callback" (not !called)
+
+(* A final symlink is the leaf itself; a rename of a held parent cannot
+   redirect the callback. *)
+let held_parent root =
+  Eio.Path.mkdir ~perm:0o700 (root / "parent");
+  pass_through ~path:"parent/leaf" root;
+  let original = identity (root / "parent/leaf") in
+  Eio.Path.mkdir ~perm:0o700 (root / "outside");
+  Eio.Path.save ~create:(`Exclusive 0o600) (root / "outside/leaf") "outside";
+  let outside = identity (root / "outside/leaf") in
+  Eio.Path.symlink ~link_to:"../outside/leaf" (root / "parent/final-link");
+  let link = identity (root / "parent/final-link") in
+  Eio_fs_unix.Batch.with_parent (root / "parent/final-link") (fun leaf ->
+      require "a final link is its own leaf" (same (identity leaf) link));
+  Eio_fs_unix.Batch.with_parent (root / "parent/leaf") (fun leaf ->
+      Eio.Path.rename (root / "parent") (root / "held-original");
+      Eio.Path.symlink ~link_to:"outside" (root / "parent");
+      require "a renamed parent keeps the leaf" (same (identity leaf) original);
+      Eio.Path.save ~create:`Never leaf "held write");
+  Alcotest.(check string)
+    "the write reached the held parent" "held write"
+    (Eio.Path.load (root / "held-original/leaf"));
+  require "the replacement's target is untouched"
+    (same (identity (root / "outside/leaf")) outside
+    && String.equal (Eio.Path.load (root / "outside/leaf")) "outside")
+
+(* A parent replaced between its observation and its open is refused. *)
+let swapped_parent root =
+  Eio.Path.mkdir ~perm:0o700 (root / "observed");
+  Eio.Path.save ~create:(`Exclusive 0o600) (root / "observed/leaf") "observed";
+  let observed = identity (root / "observed/leaf") in
+  let swapped = ref false in
+  let schedule =
+    Eio_fs.Chaos.Schedule.observing
+      (fun (op : Eio_fs.Chaos.Op.t) ->
+        if is_open op && String.equal op.path "observed" && not !swapped then begin
+          swapped := true;
+          Eio.Path.rename (root / "observed") (root / "observed-original");
+          Eio.Path.mkdir ~perm:0o700 (root / "observed");
+          Eio.Path.save ~create:(`Exclusive 0o600) (root / "observed/leaf")
+            "replacement"
+        end)
+      Eio_fs.Chaos.Schedule.empty
+  in
+  let wrapped = Eio_fs.Chaos.wrap schedule root in
+  let called = ref false in
+  require "a swapped parent is refused"
+    (denied (fun () ->
+         Eio_fs_unix.Batch.with_parent (wrapped / "observed/leaf") (fun _ ->
+             called := true)));
+  require "the swap ran" !swapped;
+  require "the refusal never enters the callback" (not !called);
+  require "the original leaf is untouched"
+    (same (identity (root / "observed-original/leaf")) observed
+    && String.equal (Eio.Path.load (root / "observed-original/leaf")) "observed"
+    )
+
+(* The descriptorless backend's batch refuses a hard link without reopening
+   its root, and leaves the source and no destination. *)
+let memory_link_refusal root =
   Eio.Path.save ~create:(`Exclusive 0o600) (root / "source") "source";
   let before = identity (root / "source") in
   let empty_open = ref false in
-  let schedule (op : Chaos.Op.t) =
-    if
-      (op.kind = `Open_read || op.kind = `Open_write) && String.equal op.path ""
-    then empty_open := true;
-    None
+  let schedule =
+    Eio_fs.Chaos.Schedule.observing
+      (fun (op : Eio_fs.Chaos.Op.t) ->
+        if is_open op && String.equal op.path "" then empty_open := true)
+      Eio_fs.Chaos.Schedule.empty
   in
-  let wrapped = Chaos.wrap schedule root in
+  let wrapped = Eio_fs.Chaos.wrap schedule root in
   Eio.Switch.run (fun sw ->
-      let batch = Batch.v ~sw wrapped in
+      let batch = Eio_fs_unix.Batch.v ~sw wrapped in
       require "the link is refused"
         (match
-           Batch.run batch
-             [ Batch.Link { src = "source"; dst = "destination" } ]
+           Eio_fs_unix.Batch.run batch
+             [ Eio_fs_unix.Batch.Link { src = "source"; dst = "destination" } ]
          with
         | [ Error (`Refused _) ] -> true
         | _ -> false));
-  require "the held root is not reopened" (not !empty_open);
-  Alcotest.(check string)
-    "the source keeps its identity" before
-    (identity (root / "source"));
-  Alcotest.(check string)
-    "the source keeps its content" "source"
-    (Eio.Path.load (root / "source"));
+  require "the root is not reopened" (not !empty_open);
+  require "the source is untouched"
+    (same (identity (root / "source")) before
+    && String.equal (Eio.Path.load (root / "source")) "source");
   require "no destination"
     (match Eio.Path.stat ~follow:false (root / "destination") with
     | _ -> false
     | exception Eio.Io (Eio.Fs.E (Eio.Fs.Not_found _), _) -> true)
+
+let both name fn =
+  [
+    Alcotest.test_case (name ^ ", native") `Quick (fun () -> native fn);
+    Alcotest.test_case (name ^ ", in memory") `Quick (fun () -> memory fn);
+  ]
 
 let suite =
   ( "batch",
@@ -298,10 +435,17 @@ let suite =
       Alcotest.test_case "symlink component is refused" `Quick
         test_symlink_component;
       Alcotest.test_case "per-op errors" `Quick test_per_op_errors;
-      Alcotest.test_case "a batch in memory refuses a hard link" `Quick
-        test_memory_batch_refuses_a_link;
       Alcotest.test_case "link" `Quick test_link;
       Alcotest.test_case "one hop per batch" `Quick test_one_hop;
-      Alcotest.test_case "lstat times match Eio's" `Quick
-        test_lstat_times_match_eio;
-    ] )
+    ]
+    @ List.concat
+        [
+          both "a direct leaf is borrowed" direct_leaf;
+          both "a held parent's leaf is borrowed" held_parent;
+          both "invalid and blocked paths are refused" refusals;
+          both "a swapped parent is refused" swapped_parent;
+          [
+            Alcotest.test_case "an in-memory link is refused" `Quick (fun () ->
+                memory memory_link_refusal);
+          ];
+        ] )

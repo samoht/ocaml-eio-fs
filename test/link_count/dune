@@ -1,0 +1,3 @@
+(test
+ (name main)
+ (libraries eio eio.mock eio-fs alcotest cstruct))

@@ -1,4 +1,4 @@
-(** Fault-injection tests for {!Eio_fs_chaos.wrap}. *)
+(** Fault-injection tests for {!Eio_fs.Chaos}. *)
 
 val suite : string * unit Alcotest.test_case list
-(** [suite] tests the faults the wrapper injects. *)
+(** [suite] tests the adversarial filesystem wrapper. *)

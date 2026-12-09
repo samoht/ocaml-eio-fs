@@ -1,4 +1,5 @@
+; Native crash regressions and the typing specification use the same public API.
+
 (test
  (name test)
- (package eio-fs)
- (libraries eio eio_main eio-fs eio-fs.chaos chaos_helpers alcotest))
+ (libraries eio eio.mock eio_main eio_fs eio-fs.sync eio-fs.unix alcotest))

@@ -1,9 +1,6 @@
-(** Tests for {!Eio_fs_unix.Lease}. *)
+(** Tests for leases: what a wait on, or a look at, a lease another process
+    holds keeps open, what a shared lease holds and refuses, and what an
+    inherited descriptor keeps. *)
 
 val suite : string * unit Alcotest.test_case list
-(** [suite] tests leases taken for a callback, for a switch and after readers.
-*)
-
-val lease_suite : string * unit Alcotest.test_case list
-(** [lease_suite] is the inherited-descriptor cases, which the test executable
-    also runs alone. *)
+(** [suite] tests {!Eio_fs_unix.Lease}'s waits, looks and readers. *)

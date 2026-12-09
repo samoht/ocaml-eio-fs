@@ -1,4 +1,0 @@
-(library
- (name eio_fs_kernel)
- (package eio-fs)
- (libraries eio fmt cstruct optint))

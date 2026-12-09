@@ -4,14 +4,4 @@
 
 (mdx
  (files README.md)
- (libraries
-  eio-fs
-  eio_fs_sync
-  eio-fs.mem
-  eio-fs.chaos
-  eio-net.chaos
-  eio-chaos
-  eio
-  eio.core
-  eio_main
-  cstruct))
+ (libraries hermetic eio-fs eio eio_main assets))

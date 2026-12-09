@@ -1,13 +1,15 @@
+; Its own executable, and its own directory, so the one stanza that names
+; [Eio_fs_sync.publish_generation] is the only one that fails to build until
+; the primitive lands.
+
 (test
  (name test)
- (package eio-fs)
  (libraries
   eio
   eio.mock
   eio_main
-  eio-fs
-  eio-fs.mem
-  eio-fs.chaos
-  posix
+  eio_fs
+  eio-fs.sync
+  eio-fs.unix
   alcotest
   fmt))

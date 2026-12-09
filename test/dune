@@ -1,17 +1,12 @@
 (test
  (name test)
- (package eio-fs)
  (libraries
   eio
   eio.mock
   eio.unix
   eio_main
-  posix
-  eio-fs
-  eio-fs.mem
-  eio-fs.chaos
-  eio_fs_internal
-  chaos_helpers
+  eio_fs
+  eio-fs.sync
   unix
   alcotest
   fmt

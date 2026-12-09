@@ -3,9 +3,6 @@
   SPDX-License-Identifier: ISC
   ---------------------------------------------------------------------------*/
 
-/* Warnings are errors in the dev profile only: a compiler that warns about
-   something new must not fail an installation. */
-
 /* SEEK_DATA, SEEK_HOLE and FS_IOC_FIEMAP are behind _GNU_SOURCE on glibc, so
    the define comes before every include. */
 #ifndef _GNU_SOURCE
@@ -22,21 +19,22 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <math.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
 #include <sys/statvfs.h>
+#include <time.h>
 #include <unistd.h>
 
 #if defined(__APPLE__)
+#include <mach/mach.h>
 #include <sys/attr.h>
 #include <sys/clonefile.h>
-#include <sys/mount.h>
 #endif
 
 #if defined(__linux__)
@@ -46,12 +44,6 @@
 #include <sys/ioctl.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
-#endif
-
-/* The BSDs declare statfs in sys/mount.h, after sys/param.h. */
-#if !defined(__APPLE__) && !defined(__linux__)
-#include <sys/param.h>
-#include <sys/mount.h>
 #endif
 
 CAMLprim value caml_eio_fs_is_darwin(value unit)
@@ -65,26 +57,15 @@ CAMLprim value caml_eio_fs_is_darwin(value unit)
 #endif
 }
 
-/* Linux keeps flock(2) locks apart from fcntl(2) record locks. The BSDs and
-   Darwin keep both in one table, where they conflict. */
-CAMLprim value caml_eio_fs_flock_is_separate(value unit)
-{
-  (void)unit;
-#ifdef __linux__
-  return Val_true;
-#else
-  return Val_false;
-#endif
-}
-
-/* Acquire a BSD flock without waiting (LOCK_NB). The opened file description
-   owns this lock, so a descriptor inherited by an execed supervisor keeps it
-   held when the acquiring process closes its copy. */
-CAMLprim value caml_eio_fs_flock(value fd_v, value mode_v)
+/* Acquire a BSD flock. The opened file description owns this
+   lock, so a descriptor inherited by an execed supervisor keeps it held when
+   the acquiring process closes its copy. */
+CAMLprim value caml_eio_fs_flock(value fd_v, value mode_v, value nonblocking_v)
 {
   int fd = Int_val(fd_v);
   /* OCaml flock_mode: Exclusive = 0, Shared = 1. */
-  int operation = (Int_val(mode_v) == 1 ? LOCK_SH : LOCK_EX) | LOCK_NB;
+  int operation = (Int_val(mode_v) == 1 ? LOCK_SH : LOCK_EX)
+    | (Bool_val(nonblocking_v) ? LOCK_NB : 0);
   caml_release_runtime_system();
   int r = flock(fd, operation);
   int saved_errno = errno;
@@ -92,6 +73,143 @@ CAMLprim value caml_eio_fs_flock(value fd_v, value mode_v)
   if (r == -1)
     caml_unix_error(saved_errno, "flock", Nothing);
   return Val_unit;
+}
+
+/* A wait for a BSD flock another holder keeps: the kernel's blocking request,
+   made on a thread of its own that runs no OCaml, which writes one byte to
+   [notify] once answered, so the waiting fiber awaits the pipe and a cancel
+   reaches it. A cancel withdraws the request and joins the thread, so the
+   wait keeps no descriptor, pipe or thread past its caller. flock(2) is no
+   cancellation point, but a blocked flock returns EINTR when interrupted:
+   Darwin interrupts it with Mach's thread_abort, which reaches only a thread
+   inside the kernel's wait, so the abort is repeated until the thread has
+   answered; elsewhere the request runs with asynchronous cancellation, which
+   the C library delivers as a signal (POSIX, "Thread Cancellation"). A wait
+   that only looks ([let_go]) lets the granted lock go on the same thread
+   before it answers, so the grant never outlives the kernel's call, whenever
+   the waiting fiber runs again. */
+struct flock_wait {
+  pthread_t thread;
+  int fd;
+  int notify;
+  int operation;
+  int let_go;
+  atomic_int withdrawn;
+  atomic_int answered;
+  int err;
+};
+
+static void *flock_wait_run(void *arg)
+{
+  struct flock_wait *w = arg;
+  int r;
+#if !defined(__APPLE__)
+  pthread_setcanceltype(PTHREAD_CANCEL_ASYNCHRONOUS, NULL);
+#endif
+  do
+    r = flock(w->fd, w->operation);
+  while (r == -1 && errno == EINTR && !atomic_load(&w->withdrawn));
+#if !defined(__APPLE__)
+  /* Answered: a cancel from here on would lose a granted lock. */
+  pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, NULL);
+#endif
+  w->err = r == -1 ? errno : 0;
+  if (r == 0 && w->let_go) {
+    do
+      r = flock(w->fd, LOCK_UN);
+    while (r == -1 && errno == EINTR);
+  }
+  atomic_store(&w->answered, 1);
+  {
+    char answered = 0;
+    ssize_t n;
+    do
+      n = write(w->notify, &answered, 1);
+    while (n == -1 && errno == EINTR);
+  }
+  return NULL;
+}
+
+CAMLprim value caml_eio_fs_flock_wait_start(value fd_v, value notify_v,
+                                            value request_v)
+{
+  struct flock_wait *w = malloc(sizeof *w);
+  sigset_t all, previous;
+  int r;
+  if (w == NULL)
+    caml_raise_out_of_memory();
+  w->fd = Int_val(fd_v);
+  w->notify = Int_val(notify_v);
+  /* OCaml flock_request: Hold of flock_mode (Exclusive = 0, Shared = 1), a
+     block of tag 0, or Look, the constant 0. */
+  if (Is_block(request_v)) {
+    w->operation = Int_val(Field(request_v, 0)) == 1 ? LOCK_SH : LOCK_EX;
+    w->let_go = 0;
+  } else {
+    w->operation = LOCK_SH;
+    w->let_go = 1;
+  }
+  atomic_init(&w->withdrawn, 0);
+  atomic_init(&w->answered, 0);
+  w->err = 0;
+  /* The thread takes no signal: the process's handlers belong to OCaml. */
+  sigfillset(&all);
+  pthread_sigmask(SIG_BLOCK, &all, &previous);
+  r = pthread_create(&w->thread, NULL, flock_wait_run, w);
+  pthread_sigmask(SIG_SETMASK, &previous, NULL);
+  if (r != 0) {
+    free(w);
+    caml_unix_error(r, "pthread_create", Nothing);
+  }
+  return caml_copy_nativeint((intnat)w);
+}
+
+#if defined(__APPLE__)
+/* Interrupts the thread's request, again each millisecond until it answers:
+   an abort sent in the instant before the thread enters the kernel's wait is
+   lost. */
+static void flock_wait_withdraw(struct flock_wait *w)
+{
+  mach_port_t thread = pthread_mach_thread_np(w->thread);
+  struct timespec again = { .tv_sec = 0, .tv_nsec = 1000000 };
+  atomic_store(&w->withdrawn, 1);
+  while (!atomic_load(&w->answered)) {
+    thread_abort(thread);
+    nanosleep(&again, NULL);
+  }
+}
+#else
+static void flock_wait_withdraw(struct flock_wait *w)
+{
+  atomic_store(&w->withdrawn, 1);
+  pthread_cancel(w->thread);
+}
+#endif
+
+/* Joins the wait, withdrawing it first when [cancel]: [true] when the lock may
+   be held, granted before the withdrawal, [false] when the withdrawal ended
+   the request. A wait not withdrawn raises the error its request ended
+   with. */
+CAMLprim value caml_eio_fs_flock_wait_end(value wait_v, value cancel_v)
+{
+  struct flock_wait *w = (struct flock_wait *)Nativeint_val(wait_v);
+  int cancel = Bool_val(cancel_v);
+  void *ended = NULL;
+  int err;
+  caml_release_runtime_system();
+  if (cancel)
+    flock_wait_withdraw(w);
+  pthread_join(w->thread, &ended);
+  caml_acquire_runtime_system();
+  err = w->err;
+  free(w);
+  if (ended == PTHREAD_CANCELED)
+    return Val_true;
+  if (cancel)
+    return Val_bool(err == 0);
+  if (err != 0)
+    caml_unix_error(err, "flock", Nothing);
+  return Val_true;
 }
 
 /* Release a BSD flock. The lock belongs to the open file description, so
@@ -117,13 +235,13 @@ CAMLprim value caml_eio_fs_flock_unlock(value fd_v)
    the request: the thread is cancelled and joined, and no lock is left to the
    process unless it was granted first. The request locks what [lockf] does,
    from the descriptor's offset to the end of the file, as a read lock when
-   [shared] and as a write lock otherwise. */
+   [shared] and a write lock otherwise. */
 struct record_lock_wait {
   pthread_t thread;
   int fd;
   int notify;
-  int err;
   int shared;
+  int err;
 };
 
 static void *record_lock_wait_run(void *arg)
@@ -360,6 +478,21 @@ CAMLprim value caml_eio_fs_lock_range(value fd_v, value kind_v, value at_v,
   return Val_unit;
 }
 
+/* Whether another process holds a record lock that would refuse a write lock
+   on [len] bytes from byte [at] (POSIX fcntl F_GETLK). */
+CAMLprim value caml_eio_fs_range_locked(value fd_v, value at_v, value len_v)
+{
+  struct flock query;
+  memset(&query, 0, sizeof query);
+  query.l_type = F_WRLCK;
+  query.l_whence = SEEK_SET;
+  query.l_start = (off_t)Long_val(at_v);
+  query.l_len = (off_t)Long_val(len_v);
+  if (fcntl(Int_val(fd_v), F_GETLK, &query) == -1)
+    caml_unix_error(errno, "fcntl", Nothing);
+  return Val_bool(query.l_type != F_UNLCK);
+}
+
 /* The process holding a record lock that would refuse a write lock on [len]
    bytes from byte [at] (POSIX fcntl F_GETLK), [0] where the kernel names
    none, or [-1] where no other process holds one. */
@@ -397,52 +530,30 @@ CAMLprim value caml_eio_fs_darwin_full_fsync(value fd_v)
 #endif
 }
 
-/* The entry [name] beneath [dirfd] itself, a symbolic link included, opened
-   for a call that acts on a descriptor: O_PATH on Linux, which reads nothing
-   and needs no permission on the entry, and O_SYMLINK on Darwin, which opens a
-   final link rather than following it. A FIFO is not waited on (O_NONBLOCK)
-   and a terminal does not become the controlling one (O_NOCTTY). */
-static int eio_fs_open_entry(int dirfd, const char *name)
+/* One POSIX statvfs call. Capacity policy and arithmetic live in OCaml. */
+CAMLprim value caml_eio_fs_statvfs(value path_v)
 {
-  int fd;
-  do {
-#if defined(__linux__)
-    fd = openat(dirfd, name, O_PATH | O_NOFOLLOW | O_CLOEXEC);
-#elif defined(__APPLE__)
-    fd = openat(dirfd, name,
-                O_RDONLY | O_SYMLINK | O_NONBLOCK | O_NOCTTY | O_CLOEXEC);
-#else
-    fd = openat(dirfd, name,
-                O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_NOCTTY | O_CLOEXEC);
-#endif
-  } while (fd == -1 && errno == EINTR);
-  return fd;
-}
-
-/* One POSIX fstatvfs call on the entry [name] beneath [dirfd], never followed.
-   Capacity policy and arithmetic live in OCaml. */
-CAMLprim value caml_eio_fs_statvfsat(value dirfd_v, value name_v)
-{
-  CAMLparam2(dirfd_v, name_v);
+  CAMLparam1(path_v);
   CAMLlocal5(result, block_size, total_blocks, free_blocks, available_blocks);
-  caml_unix_check_path(name_v, "statvfs");
-  char *name = caml_stat_strdup(String_val(name_v));
-  int dirfd = Int_val(dirfd_v);
+  mlsize_t path_len = caml_string_length(path_v);
+  const char *ocaml_path = String_val(path_v);
+  if (memchr(ocaml_path, '\0', path_len) != NULL)
+    caml_invalid_argument("Eio_fs_unix.statvfs: NUL byte in path");
+
+  char *path = malloc(path_len + 1);
+  if (path == NULL)
+    caml_raise_out_of_memory();
+  memcpy(path, ocaml_path, path_len);
+  path[path_len] = '\0';
+
   struct statvfs buf;
-  int r = -1;
   caml_release_runtime_system();
-  int fd = eio_fs_open_entry(dirfd, name);
-  if (fd != -1) {
-    r = fstatvfs(fd, &buf);
-    int e = errno;
-    close(fd);
-    errno = e;
-  }
+  int r = statvfs(path, &buf);
   int saved_errno = errno;
   caml_acquire_runtime_system();
-  caml_stat_free(name);
+  free(path);
   if (r == -1)
-    caml_unix_error(saved_errno, "statvfs", name_v);
+    caml_unix_error(saved_errno, "statvfs", path_v);
 
   block_size = caml_copy_int64((int64_t)buf.f_frsize);
   total_blocks = caml_copy_int64((int64_t)buf.f_blocks);
@@ -456,63 +567,55 @@ CAMLprim value caml_eio_fs_statvfsat(value dirfd_v, value name_v)
   CAMLreturn(result);
 }
 
-/* What the volume holding the entry [name] beneath [dirfd] uses itself, the
-   entry never followed. On Darwin it is the volume's ATTR_VOL_SPACEUSED: an
-   APFS volume shares its container's space, and fstatfs and fstatvfs both
-   give the container's size and free blocks, so their difference is all the
-   container holds. Elsewhere a filesystem is a volume of its own: fstatfs's
-   blocks less its free blocks. */
-CAMLprim value caml_eio_fs_volume_used_at(value dirfd_v, value name_v)
+/* What the volume holding a path uses itself. On Darwin the volume's
+   ATTR_VOL_SPACEUSED attribute: an APFS volume shares its container's
+   space, and statfs and statvfs both give the container's size and free
+   blocks, so their difference is all the container holds. On Linux a
+   filesystem of its own: statfs's blocks less its free blocks. */
+CAMLprim value caml_eio_fs_volume_used(value path_v)
 {
-  CAMLparam2(dirfd_v, name_v);
+  CAMLparam1(path_v);
+  mlsize_t path_len = caml_string_length(path_v);
+  const char *ocaml_path = String_val(path_v);
+  if (memchr(ocaml_path, '\0', path_len) != NULL)
+    caml_invalid_argument("Eio_fs_unix.volume_used: NUL byte in path");
+
+  char *path = malloc(path_len + 1);
+  if (path == NULL)
+    caml_raise_out_of_memory();
+  memcpy(path, ocaml_path, path_len);
+  path[path_len] = '\0';
+
 #if defined(__APPLE__)
-  const char *call = "getattrlist";
-#else
-  const char *call = "statfs";
-#endif
-  caml_unix_check_path(name_v, call);
-  char *name = caml_stat_strdup(String_val(name_v));
-  int dirfd = Int_val(dirfd_v);
-  int64_t used = 0;
-  int r = -1;
+  struct attrlist attrs;
+  struct {
+    uint32_t length;
+    off_t used;
+  } __attribute__((aligned(4), packed)) buf;
+  memset(&attrs, 0, sizeof attrs);
+  attrs.bitmapcount = ATTR_BIT_MAP_COUNT;
+  attrs.volattr = ATTR_VOL_INFO | ATTR_VOL_SPACEUSED;
   caml_release_runtime_system();
-  int fd = eio_fs_open_entry(dirfd, name);
-  if (fd != -1) {
-#if defined(__APPLE__)
-    struct attrlist attrs;
-    struct {
-      uint32_t length;
-      off_t used;
-    } __attribute__((aligned(4), packed)) buf;
-    memset(&attrs, 0, sizeof attrs);
-    attrs.bitmapcount = ATTR_BIT_MAP_COUNT;
-    attrs.volattr = ATTR_VOL_INFO | ATTR_VOL_SPACEUSED;
-    r = fgetattrlist(fd, &attrs, &buf, sizeof buf, 0);
-    if (r == 0)
-      used = (int64_t)buf.used;
-#else
-    struct statfs buf;
-    r = fstatfs(fd, &buf);
-    if (r == 0) {
-#if defined(__linux__)
-      uint64_t block = buf.f_frsize ? (uint64_t)buf.f_frsize
-                                    : (uint64_t)buf.f_bsize;
-#else
-      uint64_t block = (uint64_t)buf.f_bsize;
-#endif
-      used = (int64_t)(((uint64_t)buf.f_blocks - (uint64_t)buf.f_bfree) * block);
-    }
-#endif
-    int e = errno;
-    close(fd);
-    errno = e;
-  }
+  int r = getattrlist(path, &attrs, &buf, sizeof buf, 0);
   int saved_errno = errno;
   caml_acquire_runtime_system();
-  caml_stat_free(name);
+  free(path);
   if (r == -1)
-    caml_unix_error(saved_errno, (char *)call, name_v);
-  CAMLreturn(caml_copy_int64(used));
+    caml_unix_error(saved_errno, "getattrlist", path_v);
+  CAMLreturn(caml_copy_int64((int64_t)buf.used));
+#else
+  struct statfs buf;
+  caml_release_runtime_system();
+  int r = statfs(path, &buf);
+  int saved_errno = errno;
+  caml_acquire_runtime_system();
+  free(path);
+  if (r == -1)
+    caml_unix_error(saved_errno, "statfs", path_v);
+  uint64_t block = buf.f_frsize ? (uint64_t)buf.f_frsize : (uint64_t)buf.f_bsize;
+  uint64_t used = ((uint64_t)buf.f_blocks - (uint64_t)buf.f_bfree) * block;
+  CAMLreturn(caml_copy_int64((int64_t)used));
+#endif
 }
 
 /* --- The sparse map: which bytes a file has, and where they are ---
@@ -546,24 +649,13 @@ struct eio_fs_extent {
   int64_t length;
 };
 
-/* OpenBSD has neither SEEK_DATA nor SEEK_HOLE: there the calls refuse with
-   ENOSYS. */
-#if defined(SEEK_DATA) && defined(SEEK_HOLE)
-#define EIO_FS_SEEK_DATA SEEK_DATA
-#define EIO_FS_SEEK_HOLE SEEK_HOLE
-#else
-#define EIO_FS_SEEK_DATA (-1)
-#define EIO_FS_SEEK_HOLE (-1)
-#endif
-
 static value eio_fs_seek(value fd_v, value offset_v, int whence,
                          const char *name)
 {
   CAMLparam2(fd_v, offset_v);
+  CAMLlocal1(found_v);
   int fd = Int_val(fd_v);
-  off_t offset = (off_t)Long_val(offset_v);
-  if (whence < 0)
-    caml_unix_error(ENOSYS, (char *)name, Nothing);
+  off_t offset = (off_t)Int64_val(offset_v);
 
   caml_release_runtime_system();
   off_t found = lseek(fd, offset, whence);
@@ -572,25 +664,24 @@ static value eio_fs_seek(value fd_v, value offset_v, int whence,
 
   if (found < 0) {
     /* A file whose tail is a hole answers ENXIO to SEEK_DATA, and an offset
-       at or past the end answers ENXIO to both: there is no next one, which
-       is an answer and not a failure. */
+       at or past the end answers ENXIO to both. That is an answer -- there is
+       no next one -- and not a failure. */
     if (saved_errno == ENXIO)
       CAMLreturn(Val_none);
     caml_unix_error(saved_errno, name, Nothing);
   }
-  if ((int64_t)found > (int64_t)Max_long)
-    caml_unix_error(EOVERFLOW, name, Nothing);
-  CAMLreturn(caml_alloc_some(Val_long(found)));
+  found_v = caml_copy_int64((int64_t)found);
+  CAMLreturn(caml_alloc_some(found_v));
 }
 
 CAMLprim value caml_eio_fs_seek_data(value fd_v, value offset_v)
 {
-  return eio_fs_seek(fd_v, offset_v, EIO_FS_SEEK_DATA, "seek_data");
+  return eio_fs_seek(fd_v, offset_v, SEEK_DATA, "seek_data");
 }
 
 CAMLprim value caml_eio_fs_seek_hole(value fd_v, value offset_v)
 {
-  return eio_fs_seek(fd_v, offset_v, EIO_FS_SEEK_HOLE, "seek_hole");
+  return eio_fs_seek(fd_v, offset_v, SEEK_HOLE, "seek_hole");
 }
 
 /* Fills [out] with up to [max] extents backing [offset, offset + length), in
@@ -678,16 +769,11 @@ static long eio_fs_extents_fill(int fd, int64_t offset, int64_t length,
   int64_t end = offset + length;
   for (__u32 i = 0; i < map->fm_mapped_extents && n < max; i++) {
     struct fiemap_extent *e = &map->fm_extents[i];
-    /* An extent written since the sync has no block address yet, and one
-       stored inline in metadata, unaligned, encoded or encrypted has no block
-       address of its own (btrfs and ext4 report physical 0 for inline data),
-       so there is no physical answer to give about it. That ends the batch
-       the same way a hole does. It is tested first, since a delayed extent is
-       also FIEMAP_EXTENT_UNKNOWN. */
-    if (e->fe_flags
-        & (FIEMAP_EXTENT_DELALLOC | FIEMAP_EXTENT_UNWRITTEN
-           | FIEMAP_EXTENT_DATA_INLINE | FIEMAP_EXTENT_NOT_ALIGNED
-           | FIEMAP_EXTENT_ENCODED | FIEMAP_EXTENT_DATA_ENCRYPTED))
+    /* An extent written since the sync has no block address yet, so there is
+       no physical answer to give about it. That ends the batch the same way a
+       hole does. It is tested first, since a delayed extent is also
+       FIEMAP_EXTENT_UNKNOWN. */
+    if (e->fe_flags & (FIEMAP_EXTENT_DELALLOC | FIEMAP_EXTENT_UNWRITTEN))
       break;
     if (e->fe_flags & FIEMAP_EXTENT_UNKNOWN) {
       *err = EOPNOTSUPP;
@@ -734,8 +820,8 @@ CAMLprim value caml_eio_fs_extents(value fd_v, value offset_v, value length_v,
   CAMLparam4(fd_v, offset_v, length_v, max_v);
   CAMLlocal3(list, cell, extent);
   int fd = Int_val(fd_v);
-  int64_t offset = (int64_t)Long_val(offset_v);
-  int64_t length = (int64_t)Long_val(length_v);
+  int64_t offset = Int64_val(offset_v);
+  int64_t length = Int64_val(length_v);
   long max = Long_val(max_v);
   int err = 0;
   const char *what = "extents";
@@ -744,11 +830,6 @@ CAMLprim value caml_eio_fs_extents(value fd_v, value offset_v, value length_v,
     caml_invalid_argument("Eio_fs_unix.extents: max out of range");
   if (offset < 0 || length < 0)
     caml_invalid_argument("Eio_fs_unix.extents: negative offset or length");
-  if (length > (int64_t)Max_long - offset)
-    caml_invalid_argument("Eio_fs_unix.extents: range past the largest offset");
-  /* An empty range has no extent; FIEMAP refuses one with EINVAL. */
-  if (length == 0)
-    CAMLreturn(Val_emptylist);
 
   struct eio_fs_extent *out =
       malloc((size_t)max * sizeof(struct eio_fs_extent));
@@ -764,20 +845,13 @@ CAMLprim value caml_eio_fs_extents(value fd_v, value offset_v, value length_v,
     caml_unix_error(err, what, Nothing);
   }
 
-  /* A device offset past the largest int has no answer to give. */
-  for (long i = 0; i < n; i++)
-    if (out[i].physical > (int64_t)Max_long) {
-      free(out);
-      caml_unix_error(EOVERFLOW, (char *)what, Nothing);
-    }
-
   /* Built back to front so the list comes out in increasing logical order. */
   list = Val_emptylist;
   for (long i = n - 1; i >= 0; i--) {
-    extent = caml_alloc_small(3, 0);
-    Field(extent, 0) = Val_long(out[i].logical);
-    Field(extent, 1) = Val_long(out[i].physical);
-    Field(extent, 2) = Val_long(out[i].length);
+    extent = caml_alloc_tuple(3);
+    Store_field(extent, 0, caml_copy_int64(out[i].logical));
+    Store_field(extent, 1, caml_copy_int64(out[i].physical));
+    Store_field(extent, 2, caml_copy_int64(out[i].length));
     cell = caml_alloc_small(2, Tag_cons);
     Field(cell, 0) = extent;
     Field(cell, 1) = list;
@@ -787,8 +861,7 @@ CAMLprim value caml_eio_fs_extents(value fd_v, value offset_v, value length_v,
   CAMLreturn(list);
 }
 
-/* Linux renameat2(RENAME_NOREPLACE), FreeBSD renameat2(AT_RENAME_NOREPLACE),
-   Darwin renameatx_np(RENAME_EXCL).
+/* Linux renameat2(RENAME_NOREPLACE), Darwin renameatx_np(RENAME_EXCL).
    Both names are basenames under already-open directory descriptors. */
 CAMLprim value caml_eio_fs_rename_exclusive(value srcfd_v, value src_v,
                                           value dstfd_v, value dst_v)
@@ -806,11 +879,7 @@ CAMLprim value caml_eio_fs_rename_exclusive(value srcfd_v, value src_v,
     r = renameatx_np(srcfd, src, dstfd, dst, RENAME_EXCL);
 #elif defined(__linux__) && defined(SYS_renameat2)
     r = syscall(SYS_renameat2, srcfd, src, dstfd, dst, RENAME_NOREPLACE);
-#elif defined(__FreeBSD__) && defined(AT_RENAME_NOREPLACE)
-    r = renameat2(srcfd, src, dstfd, dst, AT_RENAME_NOREPLACE);
 #else
-    (void)srcfd;
-    (void)dstfd;
     errno = ENOSYS;
     r = -1;
 #endif
@@ -826,249 +895,180 @@ CAMLprim value caml_eio_fs_rename_exclusive(value srcfd_v, value src_v,
 
 /* --- Extended attributes ---
 
-   POSIX has no extended-attribute call, and neither Linux nor Darwin has one
-   that takes a directory descriptor and a name. Each call here acts on the
-   entry [name] beneath [dirfd] itself, a symbolic link included, never on
-   what it points to. Darwin opens the entry once (O_SYMLINK) and calls
-   flistxattr(2), fgetxattr(2) and fsetxattr(2) on it. Linux cannot read the
-   attributes of a link through a descriptor, so it names the entry through
-   the parent's own /proc link and calls llistxattr(2), lgetxattr(2) and
-   lsetxattr(2): the kernel resolves that link to the directory [dirfd] holds,
-   whatever has been renamed since, and does not follow [name]. */
+   POSIX has no extended-attribute call; Linux and Darwin each have one family
+   with different spellings. Linux names the no-follow form with an [l]
+   prefix (llistxattr(2), lgetxattr(2), lsetxattr(2)); Darwin passes
+   XATTR_NOFOLLOW to listxattr(2), getxattr(2) and setxattr(2), which also take
+   a resource-fork position, always 0 here. Every call acts on the named entry
+   itself, a symbolic link included, never on what it points to. */
 
 #if defined(__linux__) || defined(__APPLE__)
 #include <sys/xattr.h>
 #endif
 
-typedef struct {
-  int fd;     /* Darwin: the entry itself. */
-  char *path; /* Linux: the entry through its parent's /proc link. */
-} eio_fs_entry;
-
-static int eio_fs_entry_open(int dirfd, const char *name, eio_fs_entry *e)
+static char *eio_fs_cstring(value v, const char *what)
 {
-  e->fd = -1;
-  e->path = NULL;
-#if defined(__APPLE__)
-  e->fd = eio_fs_open_entry(dirfd, name);
-  return e->fd == -1 ? -1 : 0;
-#elif defined(__linux__)
-  if (access("/proc/self/fd", F_OK) == -1) {
-    errno = ENOTSUP;
-    return -1;
-  }
-  size_t len = strlen(name) + 32;
-  e->path = malloc(len);
-  if (e->path == NULL) {
-    errno = ENOMEM;
-    return -1;
-  }
-  snprintf(e->path, len, "/proc/self/fd/%d/%s", dirfd, name);
-  return 0;
-#else
-  (void)dirfd;
-  (void)name;
-  errno = ENOSYS;
-  return -1;
-#endif
-}
-
-static void eio_fs_entry_close(eio_fs_entry *e)
-{
-  if (e->fd != -1)
-    close(e->fd);
-  free(e->path);
-}
-
-static ssize_t eio_fs_listxattr(eio_fs_entry *e, char *buf, size_t size)
-{
-#if defined(__APPLE__)
-  return flistxattr(e->fd, buf, size, 0);
-#elif defined(__linux__)
-  return llistxattr(e->path, buf, size);
-#else
-  (void)e; (void)buf; (void)size;
-  errno = ENOSYS;
-  return -1;
-#endif
-}
-
-static ssize_t eio_fs_getxattr(eio_fs_entry *e, const char *name, void *buf,
-                               size_t size)
-{
-#if defined(__APPLE__)
-  return fgetxattr(e->fd, name, buf, size, 0, 0);
-#elif defined(__linux__)
-  return lgetxattr(e->path, name, buf, size);
-#else
-  (void)e; (void)name; (void)buf; (void)size;
-  errno = ENOSYS;
-  return -1;
-#endif
-}
-
-static int eio_fs_setxattr(eio_fs_entry *e, const char *name, const void *buf,
-                           size_t size)
-{
-#if defined(__APPLE__)
-  return fsetxattr(e->fd, name, buf, size, 0, 0);
-#elif defined(__linux__)
-  return lsetxattr(e->path, name, buf, size, 0);
-#else
-  (void)e; (void)name; (void)buf; (void)size;
-  errno = ENOSYS;
-  return -1;
-#endif
-}
-
-static void eio_fs_check_nul(value v, const char *what)
-{
-  if (memchr(String_val(v), '\0', caml_string_length(v)) != NULL)
+  mlsize_t len = caml_string_length(v);
+  const char *s = String_val(v);
+  if (memchr(s, '\0', len) != NULL)
     caml_invalid_argument(what);
+  char *c = malloc(len + 1);
+  if (c == NULL)
+    caml_raise_out_of_memory();
+  memcpy(c, s, len);
+  c[len] = '\0';
+  return c;
 }
 
-/* The size query and the read are two calls on one opened entry, and an
-   attribute can grow in between: ERANGE on the read asks again. The result is
-   the raw bytes the kernel returns, which the OCaml side cuts. */
-static value eio_fs_read_sized(value dirfd_v, value entry_v, value name_v,
-                               const char *what)
+static ssize_t eio_fs_llistxattr(const char *path, char *buf, size_t size)
 {
-  CAMLparam3(dirfd_v, entry_v, name_v);
+#if defined(__linux__)
+  return llistxattr(path, buf, size);
+#elif defined(__APPLE__)
+  return listxattr(path, buf, size, XATTR_NOFOLLOW);
+#else
+  (void)path; (void)buf; (void)size;
+  errno = ENOSYS;
+  return -1;
+#endif
+}
+
+static ssize_t eio_fs_lgetxattr(const char *path, const char *name, void *buf,
+                                size_t size)
+{
+#if defined(__linux__)
+  return lgetxattr(path, name, buf, size);
+#elif defined(__APPLE__)
+  return getxattr(path, name, buf, size, 0, XATTR_NOFOLLOW);
+#else
+  (void)path; (void)name; (void)buf; (void)size;
+  errno = ENOSYS;
+  return -1;
+#endif
+}
+
+static int eio_fs_lsetxattr(const char *path, const char *name,
+                            const void *buf, size_t size)
+{
+#if defined(__linux__)
+  return lsetxattr(path, name, buf, size, 0);
+#elif defined(__APPLE__)
+  return setxattr(path, name, buf, size, 0, XATTR_NOFOLLOW);
+#else
+  (void)path; (void)name; (void)buf; (void)size;
+  errno = ENOSYS;
+  return -1;
+#endif
+}
+
+/* The size query and the read are two calls, and an attribute can grow in
+   between: ERANGE on the read asks again. The result is the raw bytes the
+   kernel returns, which the OCaml side cuts. */
+static value eio_fs_read_sized(value path_v, value name_v, const char *what)
+{
+  CAMLparam2(path_v, name_v);
   CAMLlocal1(result);
-  /* Both are checked before either is copied, so a refusal leaks nothing. */
-  eio_fs_check_nul(entry_v, "Eio_fs_unix: NUL byte in path");
+  char *path = eio_fs_cstring(path_v, "Eio_fs_unix: NUL byte in path");
+  char *name = NULL;
   if (Is_block(name_v))
-    eio_fs_check_nul(Field(name_v, 0), "Eio_fs_unix: NUL byte in name");
-  char *entry = caml_stat_strdup(String_val(entry_v));
-  char *name = Is_block(name_v) ? caml_stat_strdup(String_val(Field(name_v, 0)))
-                                : NULL;
-  int dirfd = Int_val(dirfd_v);
+    name = eio_fs_cstring(Field(name_v, 0), "Eio_fs_unix: NUL byte in name");
   char *buf = NULL;
-  ssize_t n = -1;
+  ssize_t n;
   int saved_errno;
-  eio_fs_entry e;
-  caml_release_runtime_system();
-  if (eio_fs_entry_open(dirfd, entry, &e) == -1) {
+  for (;;) {
+    caml_release_runtime_system();
+    n = name ? eio_fs_lgetxattr(path, name, NULL, 0)
+             : eio_fs_llistxattr(path, NULL, 0);
     saved_errno = errno;
-  } else {
-    for (;;) {
-      n = name ? eio_fs_getxattr(&e, name, NULL, 0)
-               : eio_fs_listxattr(&e, NULL, 0);
-      saved_errno = errno;
-      if (n > 0) {
-        buf = malloc((size_t)n);
-        if (buf == NULL) {
-          n = -1;
-          saved_errno = ENOMEM;
-          break;
-        }
-        ssize_t m = name ? eio_fs_getxattr(&e, name, buf, (size_t)n)
-                         : eio_fs_listxattr(&e, buf, (size_t)n);
-        saved_errno = errno;
-        if (m == -1 && saved_errno == ERANGE) {
-          free(buf);
-          buf = NULL;
-          continue;
-        }
-        n = m;
+    if (n > 0) {
+      buf = malloc((size_t)n);
+      if (buf == NULL) {
+        caml_acquire_runtime_system();
+        free(path);
+        free(name);
+        caml_raise_out_of_memory();
       }
-      break;
+      ssize_t m = name ? eio_fs_lgetxattr(path, name, buf, (size_t)n)
+                       : eio_fs_llistxattr(path, buf, (size_t)n);
+      saved_errno = errno;
+      if (m == -1 && saved_errno == ERANGE) {
+        free(buf);
+        buf = NULL;
+        caml_acquire_runtime_system();
+        continue;
+      }
+      n = m;
     }
-    eio_fs_entry_close(&e);
+    caml_acquire_runtime_system();
+    break;
   }
-  caml_acquire_runtime_system();
-  caml_stat_free(entry);
-  caml_stat_free(name);
+  free(path);
+  free(name);
   if (n == -1) {
     free(buf);
-    caml_unix_error(saved_errno, (char *)what, entry_v);
+    caml_unix_error(saved_errno, (char *)what, path_v);
   }
   result = caml_alloc_initialized_string((mlsize_t)n, n > 0 ? buf : "");
   free(buf);
   CAMLreturn(result);
 }
 
-CAMLprim value caml_eio_fs_listxattrat(value dirfd_v, value entry_v)
+CAMLprim value caml_eio_fs_llistxattr(value path_v)
 {
-  return eio_fs_read_sized(dirfd_v, entry_v, Val_none, "listxattr");
+  return eio_fs_read_sized(path_v, Val_none, "llistxattr");
 }
 
-CAMLprim value caml_eio_fs_getxattrat(value dirfd_v, value entry_v,
-                                      value name_v)
+CAMLprim value caml_eio_fs_lgetxattr(value path_v, value name_v)
 {
-  CAMLparam3(dirfd_v, entry_v, name_v);
+  CAMLparam2(path_v, name_v);
   CAMLlocal1(some);
   some = caml_alloc_some(name_v);
-  CAMLreturn(eio_fs_read_sized(dirfd_v, entry_v, some, "getxattr"));
+  CAMLreturn(eio_fs_read_sized(path_v, some, "lgetxattr"));
 }
 
-/* The errno of an attribute that is not there: ENOATTR on Darwin, ENODATA
-   on Linux, which Unix reports as EUNKNOWNERR. */
-CAMLprim value caml_eio_fs_enoattr(value unit)
+CAMLprim value caml_eio_fs_lsetxattr(value path_v, value name_v, value data_v)
 {
-  (void)unit;
-#if defined(__APPLE__)
-  return Val_int(ENOATTR);
-#elif defined(ENODATA)
-  return Val_int(ENODATA);
-#else
-  return Val_int(-1);
-#endif
-}
-
-CAMLprim value caml_eio_fs_setxattrat(value dirfd_v, value entry_v,
-                                      value name_v, value data_v)
-{
-  CAMLparam4(dirfd_v, entry_v, name_v, data_v);
-  eio_fs_check_nul(entry_v, "Eio_fs_unix: NUL byte in path");
-  eio_fs_check_nul(name_v, "Eio_fs_unix: NUL byte in name");
-  char *entry = caml_stat_strdup(String_val(entry_v));
-  char *name = caml_stat_strdup(String_val(name_v));
+  CAMLparam3(path_v, name_v, data_v);
+  char *path = eio_fs_cstring(path_v, "Eio_fs_unix: NUL byte in path");
+  char *name = eio_fs_cstring(name_v, "Eio_fs_unix: NUL byte in name");
   size_t len = caml_string_length(data_v);
-  char *data = caml_stat_alloc(len > 0 ? len : 1);
-  memcpy(data, String_val(data_v), len);
-  int dirfd = Int_val(dirfd_v);
-  int r = -1;
-  eio_fs_entry e;
-  caml_release_runtime_system();
-  if (eio_fs_entry_open(dirfd, entry, &e) != -1) {
-    r = eio_fs_setxattr(&e, name, data, len);
-    int saved = errno;
-    eio_fs_entry_close(&e);
-    errno = saved;
+  char *data = malloc(len > 0 ? len : 1);
+  if (data == NULL) {
+    free(path);
+    free(name);
+    caml_raise_out_of_memory();
   }
+  memcpy(data, String_val(data_v), len);
+  caml_release_runtime_system();
+  int r = eio_fs_lsetxattr(path, name, data, len);
   int saved_errno = errno;
   caml_acquire_runtime_system();
-  caml_stat_free(entry);
-  caml_stat_free(name);
-  caml_stat_free(data);
+  free(path);
+  free(name);
+  free(data);
   if (r == -1)
-    caml_unix_error(saved_errno, "setxattr", entry_v);
+    caml_unix_error(saved_errno, "lsetxattr", path_v);
   CAMLreturn(Val_unit);
 }
 
-/* One clonefileat(2) of the entry [src] beneath [srcfd], a file, a symbolic
-   link (CLONE_NOFOLLOW) or a directory and everything under it, to [dst]
-   beneath [dstfd], which must not exist. A platform or a file system that
-   cannot clone, or two volumes, answer false and write nothing; any other
-   failure is an error. The clone is owned by the caller (CLONE_NOOWNERCOPY),
-   as a copy it made would be. */
-CAMLprim value caml_eio_fs_clone_at(value srcfd_v, value src_v, value dstfd_v,
-                                    value dst_v)
+/* One clonefile(2) of a file, or of a directory and everything under it, into
+   a destination that does not exist. A platform or a file system that cannot
+   clone, or two volumes, answer false and write nothing; any other failure is
+   an error. The clone is owned by the caller (CLONE_NOOWNERCOPY), as a copy
+   it made would be. */
+CAMLprim value caml_eio_fs_clone_tree(value src_v, value dst_v)
 {
-  CAMLparam4(srcfd_v, src_v, dstfd_v, dst_v);
-  caml_unix_check_path(src_v, "clonefileat");
-  caml_unix_check_path(dst_v, "clonefileat");
+  CAMLparam2(src_v, dst_v);
+  if (memchr(String_val(src_v), '\0', caml_string_length(src_v)) != NULL ||
+      memchr(String_val(dst_v), '\0', caml_string_length(dst_v)) != NULL)
+    caml_invalid_argument("Eio_fs_unix.clone_tree: NUL byte in path");
   char *src = caml_stat_strdup(String_val(src_v));
   char *dst = caml_stat_strdup(String_val(dst_v));
-  int srcfd = Int_val(srcfd_v), dstfd = Int_val(dstfd_v);
   int r;
   caml_release_runtime_system();
 #if defined(__APPLE__)
-  r = clonefileat(srcfd, src, dstfd, dst, CLONE_NOFOLLOW | CLONE_NOOWNERCOPY);
+  r = clonefile(src, dst, CLONE_NOOWNERCOPY);
 #else
-  (void)srcfd;
-  (void)dstfd;
   errno = ENOTSUP;
   r = -1;
 #endif
@@ -1080,16 +1080,16 @@ CAMLprim value caml_eio_fs_clone_at(value srcfd_v, value src_v, value dstfd_v,
     CAMLreturn(Val_true);
   if (saved_errno == ENOTSUP || saved_errno == EXDEV)
     CAMLreturn(Val_false);
-  caml_unix_error(saved_errno, "clonefileat", src_v);
+  caml_unix_error(saved_errno, "clonefile", src_v);
   CAMLreturn(Val_false);
 }
 
-/* --- Batched confined directory operations ---
+/* --- Confined directory operations, relative to a directory descriptor ---
 
-   Each stub is one call of a Batch operation: it copies its arguments out of
-   the OCaml heap, releases the runtime for the system calls and raises
-   Unix_error on failure. Batch.run calls them from one system thread; Link
-   calls openat, mkdirat, symlinkat and fstatat one per system thread. */
+   Each stub is one call of a Batch or a Link operation: it copies its
+   arguments out of the OCaml heap, releases the runtime for the system calls
+   and raises Unix_error on failure. Batch.run calls them from one system
+   thread, and Link one call to a system thread. */
 
 #include <sys/stat.h>
 
@@ -1099,7 +1099,7 @@ static int eio_fs_batch_retry_close(int fd)
   return (r == -1 && errno == EINTR) ? 0 : r;
 }
 
-CAMLprim value caml_eio_fs_batch_open_dir(value dirfd_v, value name_v)
+static value eio_fs_batch_open(value dirfd_v, value name_v, int flags)
 {
   CAMLparam2(dirfd_v, name_v);
   caml_unix_check_path(name_v, "openat");
@@ -1107,8 +1107,7 @@ CAMLprim value caml_eio_fs_batch_open_dir(value dirfd_v, value name_v)
   int fd;
   caml_release_runtime_system();
   do {
-    fd = openat(Int_val(dirfd_v), name,
-                O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    fd = openat(Int_val(dirfd_v), name, flags);
   } while (fd == -1 && errno == EINTR);
   int saved_errno = errno;
   caml_acquire_runtime_system();
@@ -1116,6 +1115,19 @@ CAMLprim value caml_eio_fs_batch_open_dir(value dirfd_v, value name_v)
   if (fd == -1)
     caml_unix_error(saved_errno, "openat", name_v);
   CAMLreturn(Val_int(fd));
+}
+
+CAMLprim value caml_eio_fs_batch_open_dir(value dirfd_v, value name_v)
+{
+  return eio_fs_batch_open(dirfd_v, name_v,
+                           O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+}
+
+/* The entry [name] opened for reading, a symbolic link refused (ELOOP) and
+   never followed. */
+CAMLprim value caml_eio_fs_batch_open_file(value dirfd_v, value name_v)
+{
+  return eio_fs_batch_open(dirfd_v, name_v, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
 }
 
 CAMLprim value caml_eio_fs_batch_create(value dirfd_v, value name_v,
@@ -1180,9 +1192,7 @@ CAMLprim value caml_eio_fs_batch_mkdir(value dirfd_v, value name_v,
   char *name = caml_stat_strdup(String_val(name_v));
   int r;
   caml_release_runtime_system();
-  do {
-    r = mkdirat(Int_val(dirfd_v), name, (mode_t)Int_val(perm_v));
-  } while (r == -1 && errno == EINTR);
+  r = mkdirat(Int_val(dirfd_v), name, (mode_t)Int_val(perm_v));
   int saved_errno = errno;
   caml_acquire_runtime_system();
   caml_stat_free(name);
@@ -1201,9 +1211,7 @@ CAMLprim value caml_eio_fs_batch_symlink(value target_v, value dirfd_v,
   char *name = caml_stat_strdup(String_val(name_v));
   int r;
   caml_release_runtime_system();
-  do {
-    r = symlinkat(target, Int_val(dirfd_v), name);
-  } while (r == -1 && errno == EINTR);
+  r = symlinkat(target, Int_val(dirfd_v), name);
   int saved_errno = errno;
   caml_acquire_runtime_system();
   caml_stat_free(target);
@@ -1211,6 +1219,48 @@ CAMLprim value caml_eio_fs_batch_symlink(value target_v, value dirfd_v,
   if (r == -1)
     caml_unix_error(saved_errno, "symlinkat", name_v);
   CAMLreturn(Val_unit);
+}
+
+/* readlinkat(2) into a buffer that doubles until the target fits: the
+   kernel truncates silently, so a read that fills the buffer is retried. */
+CAMLprim value caml_eio_fs_batch_readlink(value dirfd_v, value name_v)
+{
+  CAMLparam2(dirfd_v, name_v);
+  CAMLlocal1(res);
+  caml_unix_check_path(name_v, "readlinkat");
+  char *name = caml_stat_strdup(String_val(name_v));
+  int dirfd = Int_val(dirfd_v);
+  size_t size = 256;
+  char *buf = NULL;
+  ssize_t r;
+  int saved_errno = 0;
+  caml_release_runtime_system();
+  for (;;) {
+    char *grown = realloc(buf, size);
+    if (grown == NULL) {
+      r = -1;
+      saved_errno = ENOMEM;
+      break;
+    }
+    buf = grown;
+    r = readlinkat(dirfd, name, buf, size);
+    if (r == -1) {
+      saved_errno = errno;
+      break;
+    }
+    if ((size_t)r < size)
+      break;
+    size *= 2;
+  }
+  caml_acquire_runtime_system();
+  caml_stat_free(name);
+  if (r == -1) {
+    free(buf);
+    caml_unix_error(saved_errno, "readlinkat", name_v);
+  }
+  res = caml_alloc_initialized_string((mlsize_t)r, buf);
+  free(buf);
+  CAMLreturn(res);
 }
 
 CAMLprim value caml_eio_fs_batch_unlink(value dirfd_v, value name_v,
@@ -1273,19 +1323,38 @@ CAMLprim value caml_eio_fs_batch_link(value srcfd_v, value src_v,
   CAMLreturn(Val_unit);
 }
 
-/* [st] as a block of 13 fields in the order of At.raw_stat: ten boxed int64
-   (dev, ino, mode, nlink, uid, gid, rdev, size, blksize, blocks) and three
-   boxed doubles, the times [at], [mt] and [ct]. */
-static value eio_fs_stat_value(const struct stat *st, double at, double mt,
-                               double ct)
+/* The result is a block of 15 fields in the order of Batch.raw_stat: ten
+   boxed int64 (dev, ino, mode, nlink, uid, gid, rdev, size, blksize, blocks)
+   and three boxed doubles (atime, mtime, ctime). */
+CAMLprim value caml_eio_fs_batch_lstat(value dirfd_v, value name_v)
 {
-  CAMLparam0();
+  CAMLparam2(dirfd_v, name_v);
   CAMLlocal2(res, v);
-  int64_t ints[10] = {(int64_t)st->st_dev,    (int64_t)st->st_ino,
-                      (int64_t)st->st_mode,   (int64_t)st->st_nlink,
-                      (int64_t)st->st_uid,    (int64_t)st->st_gid,
-                      (int64_t)st->st_rdev,   (int64_t)st->st_size,
-                      (int64_t)st->st_blksize, (int64_t)st->st_blocks};
+  caml_unix_check_path(name_v, "fstatat");
+  char *name = caml_stat_strdup(String_val(name_v));
+  struct stat st;
+  int r;
+  caml_release_runtime_system();
+  r = fstatat(Int_val(dirfd_v), name, &st, AT_SYMLINK_NOFOLLOW);
+  int saved_errno = errno;
+  caml_acquire_runtime_system();
+  caml_stat_free(name);
+  if (r == -1)
+    caml_unix_error(saved_errno, "fstatat", name_v);
+#if defined(__APPLE__)
+  double at = st.st_atimespec.tv_sec + st.st_atimespec.tv_nsec / 1e9;
+  double mt = st.st_mtimespec.tv_sec + st.st_mtimespec.tv_nsec / 1e9;
+  double ct = st.st_ctimespec.tv_sec + st.st_ctimespec.tv_nsec / 1e9;
+#else
+  double at = st.st_atim.tv_sec + st.st_atim.tv_nsec / 1e9;
+  double mt = st.st_mtim.tv_sec + st.st_mtim.tv_nsec / 1e9;
+  double ct = st.st_ctim.tv_sec + st.st_ctim.tv_nsec / 1e9;
+#endif
+  int64_t ints[10] = {(int64_t)st.st_dev,    (int64_t)st.st_ino,
+                      (int64_t)st.st_mode,   (int64_t)st.st_nlink,
+                      (int64_t)st.st_uid,    (int64_t)st.st_gid,
+                      (int64_t)st.st_rdev,   (int64_t)st.st_size,
+                      (int64_t)st.st_blksize, (int64_t)st.st_blocks};
   double times[3] = {at, mt, ct};
   res = caml_alloc_tuple(13);
   for (int i = 0; i < 10; i++) {
@@ -1299,157 +1368,64 @@ static value eio_fs_stat_value(const struct stat *st, double at, double mt,
   CAMLreturn(res);
 }
 
-#if defined(__APPLE__)
-#define EIO_FS_ATIME(st) ((st).st_atimespec)
-#define EIO_FS_MTIME(st) ((st).st_mtimespec)
-#define EIO_FS_CTIME(st) ((st).st_ctimespec)
-#else
-#define EIO_FS_ATIME(st) ((st).st_atim)
-#define EIO_FS_MTIME(st) ((st).st_mtim)
-#define EIO_FS_CTIME(st) ((st).st_ctim)
-#endif
-
-/* [t] in seconds, its whole part kept at [t]'s own second where the sum
-   rounds up to the next one, as Eio's own stat does. */
-static double eio_fs_timestamp(struct timespec t)
-{
-  double s = (double)t.tv_sec;
-  double f = s + (double)t.tv_nsec / 1e9;
-  return floor(f) == s ? f : nextafter(f, -INFINITY);
-}
-
-CAMLprim value caml_eio_fs_batch_lstat(value dirfd_v, value name_v)
-{
-  CAMLparam2(dirfd_v, name_v);
-  caml_unix_check_path(name_v, "fstatat");
-  char *name = caml_stat_strdup(String_val(name_v));
-  struct stat st;
-  int r;
-  caml_release_runtime_system();
-  do {
-    r = fstatat(Int_val(dirfd_v), name, &st, AT_SYMLINK_NOFOLLOW);
-  } while (r == -1 && errno == EINTR);
-  int saved_errno = errno;
-  caml_acquire_runtime_system();
-  caml_stat_free(name);
-  if (r == -1)
-    caml_unix_error(saved_errno, "fstatat", name_v);
-  CAMLreturn(eio_fs_stat_value(&st, eio_fs_timestamp(EIO_FS_ATIME(st)),
-                               eio_fs_timestamp(EIO_FS_MTIME(st)),
-                               eio_fs_timestamp(EIO_FS_CTIME(st))));
-}
-
-/* --- Calls beneath a held directory, for Link ---
-
-   Each is the one system call it names on a descriptor the caller keeps
-   open, so they work under any Eio backend: the caller makes them from a
-   system thread and the runtime is released around the call. */
-
-CAMLprim value caml_eio_fs_fstat(value fd_v)
-{
-  CAMLparam1(fd_v);
-  struct stat st;
-  int r;
-  caml_release_runtime_system();
-  do {
-    r = fstat(Int_val(fd_v), &st);
-  } while (r == -1 && errno == EINTR);
-  int saved_errno = errno;
-  caml_acquire_runtime_system();
-  if (r == -1)
-    caml_unix_error(saved_errno, "fstat", Nothing);
-  CAMLreturn(eio_fs_stat_value(&st, eio_fs_timestamp(EIO_FS_ATIME(st)),
-                               eio_fs_timestamp(EIO_FS_MTIME(st)),
-                               eio_fs_timestamp(EIO_FS_CTIME(st))));
-}
-
-/* The entry [name] beneath [dirfd] opened read-only, never through a
-   symbolic link (O_NOFOLLOW), without waiting for a FIFO's writer
-   (O_NONBLOCK) and without a terminal becoming the controlling one
-   (O_NOCTTY). */
-CAMLprim value caml_eio_fs_open_leaf(value dirfd_v, value name_v)
-{
-  CAMLparam2(dirfd_v, name_v);
-  caml_unix_check_path(name_v, "openat");
-  char *name = caml_stat_strdup(String_val(name_v));
-  int fd;
-  caml_release_runtime_system();
-  do {
-    fd = openat(Int_val(dirfd_v), name,
-                O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_NOCTTY | O_CLOEXEC);
-  } while (fd == -1 && errno == EINTR);
-  int saved_errno = errno;
-  caml_acquire_runtime_system();
-  caml_stat_free(name);
-  if (fd == -1)
-    caml_unix_error(saved_errno, "openat", name_v);
-  CAMLreturn(Val_int(fd));
-}
-
-/* The target of the symbolic link [name] beneath [dirfd], read into a
-   buffer that grows until the target fits. */
-CAMLprim value caml_eio_fs_readlinkat(value dirfd_v, value name_v)
-{
-  CAMLparam2(dirfd_v, name_v);
-  CAMLlocal1(result);
-  caml_unix_check_path(name_v, "readlinkat");
-  char *name = caml_stat_strdup(String_val(name_v));
-  int dirfd = Int_val(dirfd_v);
-  size_t size = 1024;
-  for (;;) {
-    char *buf = malloc(size);
-    if (buf == NULL) {
-      caml_stat_free(name);
-      caml_raise_out_of_memory();
-    }
-    caml_release_runtime_system();
-    ssize_t n;
-    do {
-      n = readlinkat(dirfd, name, buf, size);
-    } while (n == -1 && errno == EINTR);
-    int saved_errno = errno;
-    caml_acquire_runtime_system();
-    if (n == -1) {
-      free(buf);
-      caml_stat_free(name);
-      caml_unix_error(saved_errno, "readlinkat", name_v);
-    }
-    if ((size_t)n < size) {
-      result = caml_alloc_initialized_string(n, buf);
-      free(buf);
-      caml_stat_free(name);
-      CAMLreturn(result);
-    }
-    free(buf);
-    size *= 4;
-  }
-}
-
 /* The calls of Eio_fs_unix.Inline.fs, made on the calling thread. An
    error names the call made here, with the path; which call a backend
    makes, and so the name its error carries, is the backend's, and only the
    errno, the operation and the path are promised alike. */
 
-CAMLprim value caml_eio_fs_inline_fstatat(value path_v, value follow_v)
+#define INLINE_STAT_FIELDS 17
+
+static int inline_kind(mode_t mode)
 {
-  CAMLparam2(path_v, follow_v);
+  switch (mode & S_IFMT) {
+  case S_IFIFO: return 1;
+  case S_IFCHR: return 2;
+  case S_IFDIR: return 3;
+  case S_IFBLK: return 4;
+  case S_IFREG: return 5;
+  case S_IFLNK: return 6;
+  case S_IFSOCK: return 7;
+  default: return 0;
+  }
+}
+
+CAMLprim value caml_eio_fs_inline_fstatat(value path_v, value follow_v,
+                                          value buf_v)
+{
+  CAMLparam3(path_v, follow_v, buf_v);
   struct stat st;
   int r, saved_errno;
+  if (caml_string_length(buf_v) < INLINE_STAT_FIELDS * sizeof(int64_t))
+    caml_invalid_argument("Eio_fs_unix.Inline.fs: short stat buffer");
   caml_unix_check_path(path_v, "fstatat");
   char *path = caml_stat_strdup(String_val(path_v));
   int flags = Bool_val(follow_v) ? 0 : AT_SYMLINK_NOFOLLOW;
   caml_release_runtime_system();
-  do {
-    r = fstatat(AT_FDCWD, path, &st, flags);
-  } while (r == -1 && errno == EINTR);
+  r = fstatat(AT_FDCWD, path, &st, flags);
   saved_errno = errno;
   caml_acquire_runtime_system();
   caml_stat_free(path);
   if (r == -1)
     caml_unix_error(saved_errno, "fstatat", path_v);
-  CAMLreturn(eio_fs_stat_value(&st, eio_fs_timestamp(EIO_FS_ATIME(st)),
-                               eio_fs_timestamp(EIO_FS_MTIME(st)),
-                               eio_fs_timestamp(EIO_FS_CTIME(st))));
+#if defined(__APPLE__)
+  struct timespec at = st.st_atimespec, mt = st.st_mtimespec,
+                  ct = st.st_ctimespec;
+#else
+  struct timespec at = st.st_atim, mt = st.st_mtim, ct = st.st_ctim;
+#endif
+  int64_t fields[INLINE_STAT_FIELDS] = {
+      (int64_t)st.st_dev,    (int64_t)st.st_ino,
+      (int64_t)inline_kind(st.st_mode),
+      (int64_t)(st.st_mode & ~S_IFMT),
+      (int64_t)st.st_nlink,  (int64_t)st.st_uid,
+      (int64_t)st.st_gid,    (int64_t)st.st_rdev,
+      (int64_t)st.st_size,   (int64_t)st.st_blksize,
+      (int64_t)st.st_blocks, (int64_t)at.tv_sec,
+      (int64_t)at.tv_nsec,   (int64_t)mt.tv_sec,
+      (int64_t)mt.tv_nsec,   (int64_t)ct.tv_sec,
+      (int64_t)ct.tv_nsec};
+  memcpy(Bytes_val(buf_v), fields, sizeof fields);
+  CAMLreturn(Val_unit);
 }
 
 /* The bits of [flags_v], as Eio_fs_unix.Inline.fs sets them. */
@@ -1474,14 +1450,12 @@ CAMLprim value caml_eio_fs_inline_openat(value path_v, value flags_v,
   if (bits & INLINE_TRUNC) flags |= O_TRUNC;
   if (bits & INLINE_EXCL) flags |= O_EXCL;
   if (bits & INLINE_NOFOLLOW) flags |= O_NOFOLLOW;
-  /* As eio_posix: a name ending in a slash is a directory. */
+  /* As Eio_posix: a name ending in a slash is a directory. */
   if (len > 0 && String_val(path_v)[len - 1] == '/') flags |= O_DIRECTORY;
   caml_unix_check_path(path_v, "openat");
   char *path = caml_stat_strdup(String_val(path_v));
   caml_release_runtime_system();
-  do {
-    fd = openat(AT_FDCWD, path, flags, Int_val(perm_v));
-  } while (fd == -1 && errno == EINTR);
+  fd = openat(AT_FDCWD, path, flags, Int_val(perm_v));
   saved_errno = errno;
   caml_acquire_runtime_system();
   caml_stat_free(path);
@@ -1490,12 +1464,12 @@ CAMLprim value caml_eio_fs_inline_openat(value path_v, value flags_v,
   CAMLreturn(Val_int(fd));
 }
 
-/* Eio.unix's reading of a directory entry's type, which eio_posix's own
+/* Eio.unix's reading of a directory entry's type, which Eio_posix's own
    readdir uses: eio_unix_stubs.c exports it and installs no header. */
 CAMLprim value eio_unix_file_type_of_dtype(int d_type);
 
 /* The next entry of the open directory [dir_v], its kind and its name, as
-   eio_posix's readdir reads one; End_of_file past the last. */
+   Eio_posix's readdir reads one; End_of_file past the last. */
 CAMLprim value caml_eio_fs_inline_readdir(value dir_v)
 {
   CAMLparam1(dir_v);
