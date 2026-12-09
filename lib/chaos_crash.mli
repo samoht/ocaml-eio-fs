@@ -58,6 +58,11 @@ type trigger =
           barrier of its own leaves open. [kind] and [path] are matched
           structurally, exactly as {!type-unsynced} records them, so a {!Rename}
           names its destination and a {!Symlink} its target. *)
+  | After_nth_dir_op of { n : int; kind : op_kind; path : string }
+      (** As {!After_dir_op}, once the [n]th directory operation of that
+          {!type-op_kind} on that path (1-based) has entered the journal: the
+          window of a path a workload renames into more than once, such as a ref
+          a run commits to twice. *)
 
 (** What a crash image holds of a change that reached the store other than
     through the wrapper: by name, through a carried descriptor, or from a

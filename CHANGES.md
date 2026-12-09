@@ -16,6 +16,7 @@
 - `Eio_fs_unix.set_times`, `mkfifo`, `access`, `realpath` and `open_terminal`, each beneath a directory capability, and `statvfs`'s `transfer_size` (#41)
 - `Eio_fs_unix.unix_error` and `error_message`, the system call and reason of a failure (#42)
 - `Eio_fs_unix.remove_tree ~keep_root` and `remove_tree_exn`, which raises a refused removal (#43)
+- `Eio_fs.Chaos.Crash.After_nth_dir_op`, a cut after the nth matching directory operation (#44)
 
 ### Changed
 
