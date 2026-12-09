@@ -190,8 +190,89 @@ let test_rest () =
     [ "dangling"; "dir"; "file"; "link"; "renamed" ]
     (List.sort String.compare (Eio.Path.read_dir Eio.Path.(inline / path "")))
 
+(* A file opened to read answers its reads, its status, a positioned read and
+   a seek as the root's own file does, and carries its descriptor. A file
+   whose reads were the root's would pass this too: [test_no_hop] tells them
+   apart. *)
+let test_read_file () =
+  with_tree @@ fun ~fs ~inline path ->
+  let read root () =
+    Eio.Path.with_open_in
+      Eio.Path.(root / path "file")
+      (fun f ->
+        let stat = Eio.File.stat f in
+        let buf = Cstruct.create 2 in
+        Eio.File.pread_exact f ~file_offset:(Optint.Int63.of_int 1) [ buf ];
+        let at =
+          Eio.File.seek f (Optint.Int63.of_int 3) `Set |> Optint.Int63.to_int
+        in
+        let rest = Eio.Flow.read_all f in
+        Fmt.str "%a; %S at 1; at %d; %S after; descriptor %b" pp_stat stat
+          (Cstruct.to_string buf) at rest
+          (Option.is_some (Eio_unix.Resource.fd_opt f)))
+  in
+  let root = outcome (read fs) in
+  (match root with
+  | Ok s ->
+      Alcotest.(check bool)
+        "the root's file" true
+        (String.ends_with
+           ~suffix:"; \"at\" at 1; at 3; \"a\" after; descriptor true" s)
+  | Error e -> Alcotest.fail e);
+  Alcotest.check string_r "the same through Inline.fs" root
+    (outcome (read inline))
+
+(* A read lands in the caller's buffer: a 64 KiB read through a file the
+   Inline root opens allocates well under the bytes it reads, as one through
+   the root's file does. A read through a buffer of its own size, which costs
+   obs's collector a major collection every few readings, allocates them
+   all. *)
+let test_read_no_copy () =
+  with_tree @@ fun ~fs ~inline path ->
+  let size = 65536 in
+  Out_channel.with_open_bin (path "big") (fun oc ->
+      output_string oc (String.make size 'x'));
+  let allocated root =
+    Eio.Path.with_open_in
+      Eio.Path.(root / path "big")
+      (fun f ->
+        let buf = Cstruct.create size in
+        let before = Gc.allocated_bytes () in
+        let n = Eio.Flow.single_read f buf in
+        let after = Gc.allocated_bytes () in
+        Alcotest.(check int) "the whole read" size n;
+        Alcotest.(check string)
+          "its bytes" (String.make size 'x') (Cstruct.to_string buf);
+        after -. before)
+  in
+  let under root = allocated root < float (size / 16) in
+  Alcotest.(check bool) "the root's file (control)" true (under fs);
+  Alcotest.(check bool) "a file Inline.fs opens" true (under inline)
+
+(* A directory's barrier through the Inline root, portable and at platform
+   strength: the same answer as the root's, and the same error on a missing
+   directory. The portable route probes the handle open_in returns for a
+   sync, which a read-only implementation would not have. *)
+let test_sync_dir () =
+  with_tree @@ fun ~fs ~inline path ->
+  List.iter
+    (fun name ->
+      List.iter
+        (fun (route, sync) ->
+          let barrier root () = sync Eio.Path.(root / path name) in
+          Alcotest.check unit_r
+            (Fmt.str "%s %s" route name)
+            (outcome (barrier fs))
+            (outcome (barrier inline)))
+        [
+          ("Eio_fs_sync.sync_dir", Eio_fs_sync.sync_dir);
+          ("Eio_fs_unix.sync_dir", Eio_fs_unix.sync_dir);
+        ])
+    [ "dir"; ""; "missing" ]
+
 (* A call that hands off suspends its fiber, so another runs before it
-   returns. *)
+   returns. A file the root opens yields at each read, even on a backend
+   whose read is no system-thread hop. *)
 let test_no_hop () =
   with_tree @@ fun ~fs ~inline path ->
   let hops root =
@@ -207,7 +288,27 @@ let test_no_hop () =
          (fun () -> ran := true))
   in
   Alcotest.(check bool) "the root hands off (control)" true (hops fs);
-  Alcotest.(check bool) "Inline.fs does not" false (hops inline)
+  Alcotest.(check bool) "Inline.fs does not" false (hops inline);
+  let reads root =
+    let ran = ref false in
+    fst
+      (Eio.Fiber.pair
+         (fun () ->
+           Eio.Path.with_open_in
+             Eio.Path.(root / path "file")
+             (fun f ->
+               ignore (Eio.File.stat f);
+               let buf = Cstruct.create 2 in
+               ignore (Eio.File.pread f ~file_offset:Optint.Int63.zero [ buf ]);
+               ignore (Eio.File.seek f Optint.Int63.zero `Set);
+               Alcotest.(check string)
+                 "the file's bytes" "data" (Eio.Flow.read_all f));
+           !ran)
+         (fun () -> ran := true))
+  in
+  Alcotest.(check bool) "the root's file yields (control)" true (reads fs);
+  Alcotest.(check bool)
+    "a file Inline.fs opens reads on its caller" false (reads inline)
 
 let test_read_link () =
   with_tree @@ fun ~fs ~inline path ->
@@ -244,6 +345,9 @@ let suite =
     [
       Alcotest.test_case "stat" `Quick test_stat;
       Alcotest.test_case "open_in" `Quick test_open_in;
+      Alcotest.test_case "a file opened to read" `Quick test_read_file;
+      Alcotest.test_case "sync_dir" `Quick test_sync_dir;
+      Alcotest.test_case "a read lands in its buffer" `Quick test_read_no_copy;
       Alcotest.test_case "open_out" `Quick test_open_out;
       Alcotest.test_case "read_dir" `Quick test_read_dir;
       Alcotest.test_case "the root's other calls" `Quick test_rest;
