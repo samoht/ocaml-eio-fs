@@ -368,6 +368,65 @@ let await_free_holds_nothing () =
     (Some (`Exited 0))
     !taken
 
+(* [lookers] fibers of this process waiting for the release of one lease
+   another process holds make one kernel request between them, at two
+   lookers as at eight, and each returns once the holder lets go. A request
+   per looker, a thread and a pipe each, is what a ledger's asks paid for
+   each slot another process held. *)
+let lookers_share_one_request ~lookers () =
+  with_real_dir_env @@ fun env dir ->
+  let clock = Eio.Stdenv.clock env in
+  let lock = dir / "lock" in
+  Eio.Switch.run @@ fun sw ->
+  let _, release = holding_process ~sw ~env ~clock ~kind:"lease" ~lock in
+  let before = Eio_fs_unix.Lease.kernel_requests () in
+  let waiting = List.init lookers (fun _ -> Eio.Promise.create ()) in
+  let returned = ref 0 in
+  Eio.Fiber.both
+    (fun () ->
+      Eio.Fiber.List.iter
+        (fun (_, now_waiting) ->
+          Eio_fs_unix.Lease.await_free
+            ~on_wait:(fun () -> Eio.Promise.resolve now_waiting ())
+            lock;
+          incr returned)
+        waiting)
+    (fun () ->
+      List.iter (fun (w, _) -> Eio.Promise.await w) waiting;
+      Alcotest.(check int)
+        (Fmt.str "kernel requests for %d lookers" lookers)
+        1
+        (Eio_fs_unix.Lease.kernel_requests () - before);
+      Alcotest.check status "the holder let go when told" (`Exited 0)
+        (release ()));
+  Alcotest.(check int) "every looker returned" lookers !returned
+
+(* A shared lease or a look under a wrapper over a real directory opens its
+   rendezvous for reading, and a file the wrapper opens for reading carries no
+   descriptor of the base's; the lease is flock(2) on a descriptor, kernel
+   state the wrapper does not model, so it is taken on the base's file. A
+   reader of a store under a power-cut schedule otherwise cannot read a
+   lease at all. *)
+let under_a_wrapper () =
+  with_real_dir_env @@ fun _env dir ->
+  Eio.Path.save ~create:(`Exclusive 0o600) (dir / "lease") "";
+  List.iter
+    (fun (name, wrapped) ->
+      Eio_fs_unix.Lease.with_shared ~block:`No ~create:`Never (wrapped / "lease")
+        (fun _ -> ());
+      Alcotest.(check unit)
+        (name ^ ": a look at a free lease")
+        ()
+        (Eio_fs_unix.Lease.await_free (wrapped / "lease")))
+    [
+      ( "schedule",
+        (Eio_fs.Chaos.wrap Eio_fs.Chaos.Schedule.empty dir
+          :> Eio.Fs.dir_ty Eio.Path.t) );
+      ( "crash model",
+        (Eio_fs.Chaos.Crash.wrap (Eio_fs.Chaos.Crash.v ()) dir
+          :> Eio.Fs.dir_ty Eio.Path.t) );
+    ]
+
 let suite =
   ( "lease",
     [
@@ -381,6 +440,10 @@ let suite =
         (asks_close_their_descriptors refused_look ~asks:100);
       Alcotest.test_case "a wait for a lease's release holds nothing" `Quick
         await_free_holds_nothing;
+      Alcotest.test_case "2 lookers share one kernel request" `Quick
+        (lookers_share_one_request ~lookers:2);
+      Alcotest.test_case "8 lookers share one kernel request" `Quick
+        (lookers_share_one_request ~lookers:8);
       Alcotest.test_case "a POSIX holder refuses a reader" `Quick posix_holders;
       Alcotest.test_case "readers overlap and refuse a writer" `Quick
         readers_overlap;
@@ -392,4 +455,6 @@ let suite =
         (inherited ~take:(fun lock f -> Eio_fs_unix.Lease.with_exclusive lock f));
       Alcotest.test_case "a reader follows its inherited descriptor" `Quick
         (inherited ~take:(fun lock f -> Eio_fs_unix.Lease.with_shared lock f));
+      Alcotest.test_case "a shared lease and a look under a wrapper" `Quick
+        under_a_wrapper;
     ] )
