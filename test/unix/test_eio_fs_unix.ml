@@ -435,6 +435,28 @@ let test_remove_tree () =
     "a path that does not exist" (0, [])
     (again.entries, again.refused)
 
+let test_empty_tree () =
+  with_real_dir @@ fun dir ->
+  let tree = Eio.Path.(dir / "tree") and link = Eio.Path.(dir / "link") in
+  Eio.Path.mkdir ~perm:0o700 tree;
+  Eio.Path.save ~create:(`Exclusive 0o400) Eio.Path.(tree / "file") "bytes";
+  Eio.Path.symlink ~link_to:(snd tree) link;
+  let refused = Eio_fs_unix.remove_tree ~keep_root:true link in
+  Alcotest.(check int) "a link root is refused" 1 (List.length refused.refused);
+  Alcotest.(check bool)
+    "the link stays" true
+    (Eio.Path.kind ~follow:false link = `Symbolic_link);
+  Alcotest.(check string)
+    "the link's target stays unchanged" "bytes"
+    (Eio.Path.load Eio.Path.(tree / "file"));
+  Eio.Path.chmod ~follow:false ~perm:0o000 tree;
+  let emptied = Eio_fs_unix.remove_tree ~keep_root:true ~grant:true tree in
+  Alcotest.(check (pair int (list string)))
+    "only the child is removed" (1, [])
+    (emptied.entries, emptied.refused);
+  Alcotest.(check (list string))
+    "the directory stays empty" [] (Eio.Path.read_dir tree)
+
 (* A refusal names the path and stops what stands above it, with [last], and
    no other directory: a read-only directory keeps its file, the root keeps
    [last], and the sibling goes. The next call, granting, removes the rest. A
@@ -467,6 +489,45 @@ let test_remove_tree_refused () =
   Alcotest.(check bool)
     "nothing left" true
     (Eio.Path.kind ~follow:false tree = `Not_found)
+
+(* remove_tree_exn raises a refusal as a Failure naming every path refused,
+   each with its reason, and is done when nothing is refused, a path that does
+   not exist among them. Two read-only directories refuse a file each: a
+   Failure that kept only the first refusal, or one raised for an absent path,
+   is red here. *)
+let test_remove_tree_exn () =
+  with_real_dir @@ fun dir ->
+  let tree = Eio.Path.(dir / "tree") in
+  let a = Eio.Path.(tree / "a") and b = Eio.Path.(tree / "b") in
+  Eio.Path.mkdirs ~perm:0o755 a;
+  Eio.Path.mkdirs ~perm:0o755 b;
+  List.iter
+    (fun p -> Eio.Path.save ~create:(`Exclusive 0o644) p "bytes")
+    Eio.Path.[ a / "f"; b / "f" ];
+  Eio.Path.chmod ~follow:false ~perm:0o500 a;
+  Eio.Path.chmod ~follow:false ~perm:0o500 b;
+  let raised =
+    match Eio_fs_unix.remove_tree_exn tree with
+    | () -> None
+    | exception Failure why -> Some why
+  in
+  Eio_fs_unix.remove_tree_exn ~grant:true tree;
+  Alcotest.(check bool)
+    "nothing left" true
+    (Eio.Path.kind ~follow:false tree = `Not_found);
+  Eio_fs_unix.remove_tree_exn tree;
+  match raised with
+  | None -> Alcotest.fail "two refusals raised nothing"
+  | Some why ->
+      let refused = String.split_on_char ';' why in
+      Alcotest.(check int) "each refusal named" 2 (List.length refused);
+      List.iter
+        (fun r ->
+          Alcotest.(check bool)
+            (Fmt.str "%S gives its reason" r)
+            true
+            (String.ends_with ~suffix:"Permission denied" r))
+        refused
 
 (* The hops a removal makes follow its directories, not its files: a directory
    of 1,000 files costs what one of 100 does. One hop per entry is the cost of
@@ -3246,6 +3307,8 @@ let suite =
       Alcotest.test_case "remove_tree" `Quick test_remove_tree;
       Alcotest.test_case "remove_tree stops above a refusal" `Quick
         test_remove_tree_refused;
+      Alcotest.test_case "remove_tree_exn raises each refusal" `Quick
+        test_remove_tree_exn;
       Alcotest.test_case "remove_tree's hops follow its directories" `Quick
         test_remove_tree_hops;
       Alcotest.test_case "remove_tree ends at a cancellation" `Quick
@@ -3412,4 +3475,6 @@ let suite =
         test_xattr_does_not_follow;
       Alcotest.test_case "a revoked tree keeps no write bit" `Quick
         test_revoke_writes;
+      Alcotest.test_case "empty a directory without removing its root" `Quick
+        test_empty_tree;
     ] )

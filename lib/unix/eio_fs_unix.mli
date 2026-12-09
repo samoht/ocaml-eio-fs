@@ -886,7 +886,8 @@ type removed = {
 }
 (** The type for what {!remove_tree} did. *)
 
-val remove_tree : ?grant:bool -> ?last:string -> _ Eio.Path.t -> removed
+val remove_tree :
+  ?grant:bool -> ?keep_root:bool -> ?last:string -> _ Eio.Path.t -> removed
 (** [remove_tree path] removes [path] and, when it is a directory, everything
     under it, deepest first, each entry reached through [path]'s own directory
     capability ({!Batch}): a symbolic link is removed and never followed. It
@@ -896,6 +897,10 @@ val remove_tree : ?grant:bool -> ?last:string -> _ Eio.Path.t -> removed
     once, four at a time. A cancellation ends it at the next hop, so none
     outlasts one directory's entries.
 
+    With [~keep_root:true] it removes the contents of the root directory and
+    leaves that directory in place. A root that exists but is not a directory is
+    refused and left untouched.
+
     With [~grant:true] each directory is granted its owner's read, write and
     search before it is read, as {!grant_owner} grants it. The entry [last] of
     [path], if any, is removed only once every other entry is gone, so a removal
@@ -903,6 +908,14 @@ val remove_tree : ?grant:bool -> ?last:string -> _ Eio.Path.t -> removed
     nothing, and a [path] that does not exist removes nothing. A refusal stops
     no other directory's removal, leaves the directories above it and [last],
     and a later call goes on with what is left. *)
+
+val remove_tree_exn : ?grant:bool -> ?last:string -> _ Eio.Path.t -> unit
+(** [remove_tree_exn path] is {!remove_tree}[ path] for a caller that answers a
+    refusal as a failure.
+
+    @raise Failure
+      when the removal refused an entry, its message each refusal with its
+      reason, in the order they were met, joined by ["; "]. *)
 
 (** {1:inline Calls on the calling thread} *)
 
