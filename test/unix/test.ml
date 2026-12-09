@@ -27,7 +27,8 @@ let hold_lease () =
 let until_release_arg = "--hold-until-release"
 
 (* Holds [path] by [kind], [record] for the POSIX record lock, [shared-record]
-   for its read lock and [lease] for the BSD [flock], says ['R'] on standard output, and lets go once ['X']
+   for its read lock, [lease] for the BSD [flock] and [presence] for
+   {!Eio_fs_unix.Presence.hold}, says ['R'] on standard output, and lets go once ['X']
    arrives on standard input: exit 0. A holder that hears nothing for five
    seconds lets go by exiting 3, so a case whose wait answered only at that
    release reads it from the exit. *)
@@ -64,6 +65,11 @@ let hold_until_release kind path =
         Eio_fs_unix.Lease.with_exclusive ~block:`No
           Eio.Path.(Eio.Stdenv.fs env / path)
           (fun _ -> await_release ())
+    | "presence" ->
+        Eio_main.run @@ fun env ->
+        Eio.Switch.run @@ fun sw ->
+        Eio_fs_unix.Presence.hold ~sw Eio.Path.(Eio.Stdenv.fs env / path);
+        await_release ()
     | _ -> 5
   in
   exit code

@@ -1417,6 +1417,51 @@ let test_lease_gate_removed_under_a_waiter () =
   | `Gone -> Alcotest.fail "the waiter holds a gate no name holds"
   | `Not_taken -> Alcotest.fail "the waiter never took the lease"
 
+(* Presence: a process is present in a file while a hold of its stands, holds
+   nesting, and absent once the last ends; another process is present while it
+   holds its byte and absent once it lets go. The lock is the kernel's, so
+   another process meets this one's hold: a hold that only counts is caught
+   there, a count that lets go at the first hold's end at the nested hold, and
+   a look that answers for any lock of the file rather than the process's own
+   byte at the byte of no process. *)
+let test_presence () =
+  with_real_dir_env @@ fun env dir ->
+  let clock = Eio.Stdenv.clock env in
+  let file = dir / "present" in
+  let self = Unix.getpid () in
+  let present pid = Eio_fs_unix.Presence.held file pid in
+  let manager = Eio.Stdenv.process_mgr env in
+  let exe = Sys.executable_name in
+  let try_lock () =
+    Eio.Switch.run @@ fun sw ->
+    Eio.Process.await
+      (Eio.Process.spawn ~sw manager ~executable:exe
+         [ exe; "--try-eio-fs-lock"; Eio.Path.native_exn file ])
+  in
+  Alcotest.(check bool) "absent before any hold" false (present self);
+  Eio.Switch.run (fun outer ->
+      Eio_fs_unix.Presence.hold ~sw:outer file;
+      Eio.Switch.run (fun inner ->
+          Eio_fs_unix.Presence.hold ~sw:inner file;
+          Alcotest.(check bool) "present in a nested hold" true (present self));
+      Alcotest.(check bool)
+        "present while the outer hold stands" true (present self);
+      Alcotest.check status "another process meets the hold" (`Exited 3)
+        (try_lock ()));
+  Alcotest.(check bool) "absent once the last hold ended" false (present self);
+  Alcotest.check status "and the kernel's lock is let go" (`Exited 0)
+    (try_lock ());
+  Eio.Switch.run @@ fun sw ->
+  let child, release =
+    holding_process ~sw ~env ~clock ~kind:"presence" ~lock:file
+  in
+  let pid = Eio.Process.pid child in
+  let nobody = if pid + 1 = self then pid + 2 else pid + 1 in
+  Alcotest.(check bool) "another process is present" true (present pid);
+  Alcotest.(check bool) "a process of no hold is absent" false (present nobody);
+  Alcotest.check status "the other process lets go" (`Exited 0) (release ());
+  Alcotest.(check bool) "and is absent once it ended" false (present pid)
+
 let lease_unlock_test_case =
   Alcotest.test_case "an unlocked lease frees its inheritor" `Quick
     test_lease_unlock_frees_inherited_descriptor
@@ -1542,4 +1587,6 @@ let suite =
         test_revoke_writes;
       Alcotest.test_case "empty a directory without removing its root" `Quick
         test_empty_tree;
+      Alcotest.test_case "a presence stands while a hold of its process does"
+        `Quick test_presence;
     ] )

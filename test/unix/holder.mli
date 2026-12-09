@@ -16,10 +16,10 @@ val holding_process :
   Eio_unix.Process.ty Eio.Resource.t
   * (unit -> [ `Exited of int | `Signaled of int ])
 (** [holding_process ~sw ~env ~clock ~kind ~lock] is another process holding
-    [lock] by [kind], ["record"] or ["lease"] ([hold_until_release] in
-    [test.ml]), once it said it holds it, and the function that tells it to let
-    go and answers how it ended: [`Exited 0] when it let go then, [`Exited 3]
-    when it let go at its own five-second bound. *)
+    [lock] by [kind], ["record"], ["shared-record"], ["lease"] or ["presence"]
+    ([hold_until_release] in [test.ml]), once it said it holds it, and the
+    function that tells it to let go and answers how it ended: [`Exited 0] when
+    it let go then, [`Exited 3] when it let go at its own five-second bound. *)
 
 val status : [ `Exited of int | `Signaled of int ] Alcotest.testable
 (** [status] compares how a process ended. *)
