@@ -42,6 +42,8 @@ link name ending in a slash keeps the root's resolution.
 opam install eio-fs
 ```
 
+eio-fs needs OCaml 5.4 or later and Eio 1.7 or later.
+
 ## Usage
 
 ```ocaml
